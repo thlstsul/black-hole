@@ -78,7 +78,6 @@ impl Default for AppState {
 
 pub struct ImeUiApp {
     state: Arc<Mutex<AppState>>,
-    win_style_applied: bool,
     /// 已应用全局样式的主题（含 `System` 解析后的明暗），仅在变化时重设：
     /// 候选窗每次按键都会重绘，逐帧 `set_visuals` 会白白丢弃样式缓存。
     applied_theme: Option<(Theme, bool)>,
@@ -93,7 +92,6 @@ impl ImeUiApp {
     pub fn new(_cc: &CreationContext<'_>, state: Arc<Mutex<AppState>>) -> Self {
         Self {
             state,
-            win_style_applied: false,
             applied_theme: None,
             monitors_refreshed_at: None,
         }
@@ -103,11 +101,6 @@ impl ImeUiApp {
 impl App for ImeUiApp {
     fn ui(&mut self, ui: &mut Ui, frame: &mut Frame) {
         let ctx = ui.ctx().clone();
-        #[cfg(target_os = "windows")]
-        if !self.win_style_applied {
-            apply_windows_style(frame);
-            self.win_style_applied = true;
-        }
 
         // 显示器缓存刷新与徽标显隐读取的锁窗口保持短小，随后即释放：
         // deferred viewport 的回调与父 pass 共用同一把 state 锁，若在持锁
@@ -219,34 +212,6 @@ impl App for ImeUiApp {
             });
     }
 }
-
-#[cfg(target_os = "windows")]
-fn apply_windows_style(frame: &mut Frame) {
-    let Some(window) = frame.winit_window() else {
-        return;
-    };
-    let Ok(handle) = window.window_handle() else {
-        return;
-    };
-    let RawWindowHandle::Win32(h) = handle.as_raw() else {
-        return;
-    };
-
-    let hwnd = HWND(h.hwnd.get() as *mut c_void);
-    unsafe {
-        // 设置 DWM 圆角窗口
-        let corner_pref: u32 = 2; // DWMWCP_ROUND
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWINDOWATTRIBUTE(33),
-            &corner_pref as *const _ as *const c_void,
-            mem::size_of::<u32>() as u32,
-        );
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn apply_windows_style(_frame: &mut Frame) {}
 
 /// 获取当前显示器工作区逻辑坐标矩形（排除任务栏），用于边界防越
 pub(crate) fn get_screen_rect(frame: &Frame) -> Option<Rect> {

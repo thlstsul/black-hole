@@ -34,8 +34,6 @@ use tracing::{debug, error, info};
 #[cfg(target_os = "windows")]
 use windows::Win32::Foundation::{HWND, RECT};
 #[cfg(target_os = "windows")]
-use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
-#[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
