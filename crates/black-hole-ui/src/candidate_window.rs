@@ -3,23 +3,17 @@
 // ---------------------------------------------------------------------------
 
 use super::mode_indicator::{
-    BADGE_HEIGHT, BADGE_WIDTH, IndicatorSent, IndicatorState, MonitorRects, indicator_viewport_id,
-    render_mode_indicator,
+    BADGE_HEIGHT, BADGE_WIDTH, IndicatorState, MonitorRects, WindowMode, WindowSent,
+    render_badge_content, sync_window_commands,
 };
 use super::*;
 use eframe::egui::InnerResponse;
-use std::sync::mpsc::Receiver;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SCROLL_AREA_MAX_HEIGHT: f32 = 200.0;
-
-/// 隐藏态的停放位置（屏幕外）。eframe 在首帧渲染后会无条件
-/// `set_visible(true)`（见 `epi_integration::post_rendering`），而我们通过
-/// `ViewportCommand::Visible(false)` 发出的隐藏要等同一轮事件循环的
-/// `handle_viewport_output` 才生效，中间留有一帧的可见窗口期——启动时
-/// 表现为候选窗"一闪而过"。把窗口停到屏幕外后，即使被短暂强制显示也不可见。
-const OFFSCREEN_POS: Pos2 = Pos2::new(-32000.0, -32000.0);
 
 pub(crate) struct AppState {
     visible: bool,
@@ -47,8 +41,13 @@ pub(crate) struct AppState {
     commit_sentence: String,
     /// 中英模式徽标状态：聚焦显示、输入隐藏、切换再现（见 mode_indicator）
     indicator: IndicatorState,
+    /// 窗口级视口命令去重状态（候选/徽标/隐藏三形态统一，见 WindowSent）
+    sent: WindowSent,
     /// 显示器矩形缓存（物理像素 + 缩放），供徽标夹取光标所在工作区
     monitors: MonitorRects,
+    /// 用户主动退出（Exit 命令）标志：与 should_exit 同源，供监管循环
+    /// 区分"主动退出"与"事件循环异常结束（device lost / panic 等静默失效）"
+    exiting: Arc<AtomicBool>,
 }
 
 impl Default for AppState {
@@ -71,7 +70,9 @@ impl Default for AppState {
             completion_index: 0,
             commit_sentence: "Tab".to_string(),
             indicator: IndicatorState::default(),
+            sent: WindowSent::default(),
             monitors: Vec::new(),
+            exiting: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -83,6 +84,12 @@ pub struct ImeUiApp {
     applied_theme: Option<(Theme, bool)>,
     /// 上次刷新显示器缓存（存于 AppState.monitors）的时间
     monitors_refreshed_at: Option<Instant>,
+    /// 上一帧渲染的窗口形态：形态切换时才打日志，避免逐帧刷屏
+    last_mode: Option<WindowMode>,
+    /// 幽灵看门狗帧计数（每 GHOST_CHECK_FRAME_INTERVAL 帧抽检一次）
+    ghost_check_counter: u32,
+    /// 候选窗原生句柄缓存（首次显示分支时取，供看门狗使用）
+    cached_hwnd: Option<usize>,
 }
 
 /// 显示器拓扑仅在热插拔/显示设置变化时改变，周期刷新兜底即可
@@ -94,7 +101,74 @@ impl ImeUiApp {
             state,
             applied_theme: None,
             monitors_refreshed_at: None,
+            last_mode: None,
+            ghost_check_counter: 0,
+            cached_hwnd: None,
         }
+    }
+}
+
+impl ImeUiApp {
+    /// 幽灵看门狗：可见期间抽检 DWM 是否仍在合成本窗口。长时运行下
+    /// 透明绑定偶发脱钩——窗口 IsWindowVisible=true、egui 每帧正常
+    /// present，但 DWM 不合成，屏幕上看不到（命中测试穿透）。检测到
+    /// 即重绑 DWM 透明绑定，立即恢复（活体验证有效，见 dwm_heal）。
+    #[cfg(target_os = "windows")]
+    fn run_ghost_watchdog(
+        &mut self,
+        ctx: &Context,
+        frame: &Frame,
+        sent: WindowSent,
+        geometry_pending: bool,
+    ) {
+        // 可见形态的窗口中心（逻辑坐标）：候选与徽标均需覆盖——徽标可见
+        // 时长可达整个输入会话，同样面临透明绑定脱钩风险
+        let watch_center = match sent {
+            WindowSent::Candidates { x, y, w, h } => Some((x + w / 2.0, y + h / 2.0)),
+            WindowSent::Badge { x, y } => Some((x + BADGE_WIDTH / 2.0, y + BADGE_HEIGHT / 2.0)),
+            _ => None,
+        };
+        let Some((cx, cy)) = watch_center else {
+            return;
+        };
+        // 本帧下发了位置/尺寸/显隐命令时，窗口实际几何尚未随命令生效
+        // （OuterPosition 由 winit 在本帧结束后异步应用）：此时用目标坐标
+        // 做 WindowFromPoint 探测命中的是窗口旧位置（多为停放处或其它进程
+        // 窗口），会误判 DWM 幽灵态，故跳过本帧抽检（2026-10-27 评审 P2）
+        if geometry_pending {
+            return;
+        }
+        self.ghost_check_counter = self.ghost_check_counter.wrapping_add(1);
+        if !self
+            .ghost_check_counter
+            .is_multiple_of(GHOST_CHECK_FRAME_INTERVAL)
+        {
+            return;
+        }
+        let Some(hwnd_raw) = self.ensure_hwnd(frame) else {
+            return;
+        };
+        let ppp = ctx.pixels_per_point();
+        let center = POINT {
+            x: (cx * ppp) as i32,
+            y: (cy * ppp) as i32,
+        };
+        dwm_heal::check_and_heal(HWND(hwnd_raw as *mut c_void), center);
+    }
+
+    /// 缓存候选窗 HWND（首次成功获取后不再查询）
+    #[cfg(target_os = "windows")]
+    fn ensure_hwnd(&mut self, frame: &Frame) -> Option<usize> {
+        if self.cached_hwnd.is_some() {
+            return self.cached_hwnd;
+        }
+        let window = frame.winit_window()?;
+        let handle = window.window_handle().ok()?;
+        let RawWindowHandle::Win32(h) = handle.as_raw() else {
+            return None;
+        };
+        self.cached_hwnd = Some(h.hwnd.get() as usize);
+        self.cached_hwnd
     }
 }
 
@@ -102,12 +176,6 @@ impl App for ImeUiApp {
     fn ui(&mut self, ui: &mut Ui, frame: &mut Frame) {
         let ctx = ui.ctx().clone();
 
-        // 显示器缓存刷新与徽标显隐读取的锁窗口保持短小，随后即释放：
-        // deferred viewport 的回调与父 pass 共用同一把 state 锁，若在持锁
-        // 期间注册 viewport，而某后端（egui 的 embed_viewports，如 wasm）
-        // 同步调用该回调，就会自死锁。桌面端 eframe 的 embed_viewports 为
-        // false（回调走独立 pass），但这里不依赖该前提。
-        //
         // 显示器枚举（winit 系统调用）不持锁执行：命令线程处理每条
         // UiCommand 都要取同一把锁，持锁枚举会把进行中的命令阻塞整个
         // 枚举时长（缓存每 ~5s 过期一次即触发）。
@@ -130,7 +198,11 @@ impl App for ImeUiApp {
             }
         };
 
-        let indicator_visible = {
+        // 本帧的目标形态与窗口命令：单窗口三形态（候选/徽标/隐藏，互斥，
+        // 候选优先），由 sync_window_commands 纯函数计算并按 WindowSent 去重。
+        // 锁窗口只覆盖状态读取与 sync 计算；夹取/估算（winit 查询）都在
+        // 锁内与旧实现一致（命令线程取同一把锁，短暂阻塞可接受）。
+        let (mode, new_sent, pending_cmds) = {
             let mut state = self.state.lock().unwrap();
 
             if state.should_exit {
@@ -144,45 +216,60 @@ impl App for ImeUiApp {
                 self.monitors_refreshed_at = Some(Instant::now());
             }
 
-            state.indicator.visible
+            // 候选请求存在时走候选形态（优先级由 None/Some 区分），否则
+            // 徽标请求（visible && has_caret）或全隐藏由 sync 内部判定
+            let candidates = (state.visible && !state.candidates.is_empty()).then(|| {
+                let (w, h) = estimate_window_size(&state);
+                (state.caret_x, state.caret_y, state.caret_h, w, h)
+            });
+            let (sent, cmds) = sync_window_commands(
+                &state.indicator,
+                candidates,
+                &state.monitors,
+                ctx.pixels_per_point(),
+                get_screen_rect(frame),
+                state.sent,
+            );
+            let mode = WindowMode::of_sent(&sent);
+            state.sent = sent;
+            (mode, sent, cmds)
         };
 
-        // 中英模式徽标：与候选窗同一事件循环的 deferred viewport。
-        // 必须在候选窗早退（隐藏）之前注册，保证候选窗隐藏时徽标仍能显示。
-        // 隐藏时不再注册，egui 会自动关闭该 viewport。
-        if indicator_visible {
-            let state_arc = Arc::clone(&self.state);
-            ctx.show_viewport_deferred(
-                indicator_viewport_id(),
-                ViewportBuilder::default()
-                    .with_decorations(false)
-                    .with_transparent(true)
-                    .with_always_on_top()
-                    .with_active(false)
-                    .with_resizable(false)
-                    .with_visible(false)
-                    .with_taskbar(false)
-                    .with_inner_size([BADGE_WIDTH, BADGE_HEIGHT]),
-                move |vui, _class| {
-                    let mut guard = state_arc.lock().unwrap();
-                    // 先降级为 &mut AppState：MutexGuard 的字段访问都经过
-                    // Deref/DerefMut（借用整个 guard），无法拆分字段借用
-                    let st = &mut *guard;
-                    // 传 &mut：渲染时顺便记录已下发的 viewport 命令状态，
-                    // 避免每帧重发无变化命令而自我触发重绘（见 IndicatorSent）
-                    render_mode_indicator(&mut st.indicator, st.theme, &st.monitors, vui);
-                },
-            );
+        // 本帧下发了位置/尺寸/显隐命令时，窗口实际几何尚未随命令生效
+        // （OuterPosition 由 winit 在本帧结束后异步应用）：此时用目标坐标
+        // 做 WindowFromPoint 探测命中的是窗口旧位置（多为停放处或其它进程
+        // 窗口），会误判 DWM 幽灵态，故跳过本帧抽检（2026-10-27 评审 P2）
+        let geometry_pending = !pending_cmds.is_empty();
+        for cmd in pending_cmds {
+            ctx.send_viewport_cmd(cmd);
         }
+
+        // 形态切换日志：三态转换各打一条，避免逐帧刷屏
+        if self.last_mode != Some(mode) {
+            info!(mode = ?mode, sent = ?new_sent, "candidate window render: mode switch");
+            self.last_mode = Some(mode);
+        }
+
+        // 幽灵看门狗：可见期间抽检 DWM 是否仍在合成本窗口，检测到脱钩即
+        // 重绑透明绑定立即恢复（详见 run_ghost_watchdog）。须在 state 加锁
+        // 前调用（&mut self 与锁 guard 的借用互斥；Hidden 形态下其内部
+        // watch_center 为 None，直接返回）
+        #[cfg(target_os = "windows")]
+        self.run_ghost_watchdog(&ctx, frame, new_sent, geometry_pending);
 
         let state = self.state.lock().unwrap();
 
-        // 不可见或无候选时隐藏窗口：停放到屏幕外并置不可见。
-        // 仅 Visible(false) 不够——eframe 每帧 post_rendering 都会强制
-        // set_visible(true)，故必须同时挪出屏幕兜底。
-        if !(state.visible && !state.candidates.is_empty()) {
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(OFFSCREEN_POS));
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        // 隐藏态：无内容可画，结束本帧（停放/隐藏命令已由形态同步下发）
+        if mode == WindowMode::Hidden {
+            return;
+        }
+
+        // 可见形态下 1Hz 心跳重绘：命令去重后空闲期不再产生帧，看门狗
+        // 只在输入驱动的帧内运行会漏检幽灵态（2026-10-27 评审 P3）
+        ctx.request_repaint_after(Duration::from_secs(1));
+
+        if mode == WindowMode::Badge {
+            render_badge_content(&state.indicator, state.theme, ui);
             return;
         }
 
@@ -192,7 +279,6 @@ impl App for ImeUiApp {
         let win = &state.candidates[win_start..win_end];
         let win_selected = state.selected_index - win_start;
         let (desired_width, desired_height) = estimate_window_size(&state);
-        position_window(&ctx, &state, frame, desired_width, desired_height);
 
         let colors = theme::palette(state.theme);
         theme::sync_visuals(&ctx, state.theme, &mut self.applied_theme);
@@ -357,37 +443,104 @@ fn estimate_window_size(state: &AppState) -> (f32, f32) {
     (total_width, total_height.min(320.0))
 }
 
+/// 运行期设置快照（监管循环层级持有）：命令线程随设置类命令同步更新，
+/// 事件循环重启后据此重建 AppState，运行期配置（主题/字号/候选数/上屏键）
+/// 不回退到进程启动值（2026-10-27 评审 P3）
+struct RuntimeSettings {
+    theme: Theme,
+    cw: CandidateWindowSettings,
+    commit_sentence: String,
+}
+
 /// 启动候选窗口事件循环（阻塞当前线程）
 pub fn run_candidate_window(
     ui_rx: Receiver<UiCommand>,
     initial_theme: Theme,
     initial_cw: CandidateWindowSettings,
 ) {
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        run_candidate_window_inner(ui_rx, initial_theme, initial_cw);
+    // 命令接收端改为共享：事件循环重启后，新命令线程从同一队列继续消费，
+    // 停机期间到达的命令不会丢失。锁只覆盖 recv_timeout 调用本身。
+    let ui_rx = Arc::new(Mutex::new(ui_rx));
+    let settings = Arc::new(Mutex::new(RuntimeSettings {
+        theme: initial_theme,
+        cw: initial_cw,
+        commit_sentence: "Tab".to_string(),
     }));
-    let Err(e) = result else {
-        return;
-    };
-    let msg = e
-        .downcast_ref::<&str>()
-        .map(|s| s.to_string())
-        .or_else(|| e.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic".to_string());
-    error!(msg, "run_candidate_window panicked");
+    // 连续快速失败计数：区分偶发故障与确定性失败，后者无限重启只会
+    // 空转刷日志；本轮正常运行超 60s 视为成功清零（2026-10-27 评审 P3）
+    const MAX_CONSECUTIVE_FAILURES: u32 = 5;
+    let mut consecutive_failures: u32 = 0;
+    let mut started_at = Instant::now();
+    loop {
+        let exiting = Arc::new(AtomicBool::new(false));
+        let running = Arc::new(AtomicBool::new(true));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            run_candidate_window_inner(
+                ui_rx.clone(),
+                settings.clone(),
+                exiting.clone(),
+                running.clone(),
+            );
+        }));
+        running.store(false, Ordering::SeqCst);
+        if let Err(e) = result {
+            let msg = e
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| e.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            error!(msg, "run_candidate_window panicked");
+        }
+        if exiting.load(Ordering::SeqCst) {
+            info!("run_candidate_window: exit requested, supervisor quitting");
+            return;
+        }
+        // 本轮正常运行超过 60s 视为成功，重置连续失败计数
+        if started_at.elapsed() >= Duration::from_secs(60) {
+            consecutive_failures = 0;
+        }
+        consecutive_failures += 1;
+        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+            error!(
+                consecutive_failures,
+                "candidate window event loop keeps failing to start, giving up"
+            );
+            return;
+        }
+        // 指数退避：2s → 4s → 8s → 16s，封顶 16s
+        let backoff = Duration::from_secs(2u64 << (consecutive_failures - 1).min(3));
+        warn!(
+            consecutive_failures,
+            backoff_secs = backoff.as_secs(),
+            "run_candidate_window: event loop ended unexpectedly, restarting"
+        );
+        thread::sleep(backoff);
+        started_at = Instant::now();
+    }
 }
 
 fn run_candidate_window_inner(
-    ui_rx: Receiver<UiCommand>,
-    initial_theme: Theme,
-    initial_cw: CandidateWindowSettings,
+    ui_rx: Arc<Mutex<Receiver<UiCommand>>>,
+    settings: Arc<Mutex<RuntimeSettings>>,
+    exiting: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
 ) {
     info!("run_candidate_window: starting");
 
+    // 新窗口实例从干净计数开始：上一实例残留的命中数不得参与本轮判定
+    #[cfg(target_os = "windows")]
+    dwm_heal::reset_ghost_hits();
+
+    let (theme, cw, commit_sentence) = {
+        let s = settings.lock().unwrap();
+        (s.theme, s.cw.clone(), s.commit_sentence.clone())
+    };
     let state = Arc::new(Mutex::new(AppState {
-        theme: initial_theme,
-        font_size: initial_cw.font_size,
-        max_candidates: initial_cw.max_candidates,
+        theme,
+        font_size: cw.font_size,
+        max_candidates: cw.max_candidates,
+        commit_sentence,
+        exiting,
         ..AppState::default()
     }));
 
@@ -422,7 +575,13 @@ fn run_candidate_window_inner(
         options,
         Box::new(|cc| {
             configure_fonts(&cc.egui_ctx);
-            spawn_command_thread(cc.egui_ctx.clone(), ui_rx, Arc::clone(&state));
+            spawn_command_thread(
+                cc.egui_ctx.clone(),
+                ui_rx,
+                Arc::clone(&state),
+                running,
+                settings,
+            );
             Ok(Box::new(ImeUiApp::new(cc, state)))
         }),
     );
@@ -434,110 +593,115 @@ fn run_candidate_window_inner(
 
 /// 启动后台线程：从 channel 接收 UI 命令并应用到共享状态，
 /// 需要重绘时通知 egui。
-fn spawn_command_thread(ctx: Context, ui_rx: Receiver<UiCommand>, state: Arc<Mutex<AppState>>) {
+fn spawn_command_thread(
+    ctx: Context,
+    ui_rx: Arc<Mutex<Receiver<UiCommand>>>,
+    state: Arc<Mutex<AppState>>,
+    running: Arc<AtomicBool>,
+    settings: Arc<Mutex<RuntimeSettings>>,
+) {
     thread::spawn(move || {
         info!("channel thread started");
-        while let Ok(cmd) = ui_rx.recv() {
-            info!(
-                cmd = ?mem::discriminant(&cmd),
-                "channel thread recv"
-            );
-            // 单次加锁：apply_ui_command 与徽标可见性读取共用一把锁，
-            // 该路径是每条命令的必经热路径（锁被渲染线程整帧持有）
-            let (should_repaint, indicator_visible) = {
-                let mut s = state.lock().unwrap();
-                let repaint = apply_ui_command(&mut s, cmd);
-                (repaint, s.indicator.visible)
+        loop {
+            // 持锁仅覆盖 recv_timeout：事件循环结束后 running 置 false，
+            // 本线程须及时退出，把队列让给重启轮次的新命令线程
+            let received = {
+                let guard = match ui_rx.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                // running 检查必须在锁内、recv 之前：事件循环异常结束后的
+                // 重启窗口期内，本线程若继续消费共享队列，会把命令 apply 到
+                // 已废弃的旧 AppState（request_repaint 落在死 Context 上），
+                // 新轮次收不到；命令流密集（连续打字）时更会因收不到超时
+                // 分支而永不退出。running==false 时立即退出，队列完整留给
+                // 新线程（2026-10-27 评审 P1）
+                if !running.load(Ordering::SeqCst) {
+                    break;
+                }
+                guard.recv_timeout(Duration::from_millis(200))
             };
-            if should_repaint {
-                ctx.request_repaint();
-                // 徽标是独立的 deferred viewport，但（egui 0.36）所有 viewport
-                // 共享同一个 Context：pass 之外调用的 request_repaint() 只作用
-                // 于 ROOT（主窗口），必须用 request_repaint_of 定向徽标，否则
-                // 字样/位置变化后画面停留在旧状态
-                if indicator_visible {
-                    ctx.request_repaint_of(indicator_viewport_id());
+            match received {
+                Ok(cmd) => {
+                    info!(
+                        cmd = ?mem::discriminant(&cmd),
+                        "channel thread recv"
+                    );
+                    // apply 前复查：recv 在途 ≤200ms 内事件循环可能已结束，
+                    // 此时命令只能丢弃，不能 apply 到废弃的旧 AppState
+                    if !running.load(Ordering::SeqCst) {
+                        // Exit 是一次性命令：丢弃即永久丢失用户退出请求。
+                        // 退出语义不依赖旧 AppState 的 apply 路径，直接从共享
+                        // 状态转达给监管循环，避免 UI 进程被无限重启（评审 P3）
+                        if matches!(&cmd, UiCommand::Exit) {
+                            warn!("event loop ended while Exit in flight, forwarding exit request");
+                            if let Ok(mut s) = state.lock() {
+                                s.should_exit = true;
+                                s.exiting.store(true, Ordering::SeqCst);
+                            }
+                        } else {
+                            warn!(cmd = ?mem::discriminant(&cmd), "event loop ended while command in flight, dropping");
+                        }
+                        break;
+                    }
+                    if let UiCommand::ShowCandidates {
+                        code,
+                        candidates,
+                        selected_index,
+                        context,
+                        ..
+                    } = &cmd
+                    {
+                        info!(
+                            code_len = code.len(),
+                            candidates = candidates.len(),
+                            selected = selected_index,
+                            caret_x = context.caret_x,
+                            caret_y = context.caret_y,
+                            "show candidates reached UI"
+                        );
+                    }
+                    let settings_cmd = matches!(
+                        &cmd,
+                        UiCommand::SetTheme(_)
+                            | UiCommand::SetCandidateWindowSettings(_)
+                            | UiCommand::SetCommitSentenceKey(_)
+                    );
+                    // 单次加锁：apply_ui_command 全程持锁，该路径是每条命令
+                    // 的必经热路径（锁可能被渲染线程整帧持有）
+                    let should_repaint = {
+                        let mut s = state.lock().unwrap();
+                        apply_ui_command(&mut s, cmd)
+                    };
+                    // 设置类命令同步到监管快照：事件循环重启后据此重建
+                    // AppState，运行期配置不回退（评审 P3）
+                    if settings_cmd {
+                        let mut rt = settings.lock().unwrap();
+                        let s = state.lock().unwrap();
+                        rt.theme = s.theme;
+                        rt.cw.font_size = s.font_size;
+                        rt.cw.max_candidates = s.max_candidates;
+                        rt.commit_sentence = s.commit_sentence.clone();
+                    }
+                    // 单窗口（候选/徽标同窗）：request_repaint() 直接作用于它，
+                    // 无需旧实现（独立徽标 viewport）的定向重绘
+                    if should_repaint {
+                        ctx.request_repaint();
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if !running.load(Ordering::SeqCst) {
+                        info!("channel thread exited (event loop ended)");
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    info!("channel thread exited (channel disconnected)");
+                    break;
                 }
             }
         }
-        info!("channel thread exited");
     });
-}
-
-/// 根据光标位置与屏幕工作区计算窗口位置并下发视口命令
-fn position_window(
-    ctx: &Context,
-    state: &AppState,
-    frame: &Frame,
-    desired_width: f32,
-    desired_height: f32,
-) {
-    ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
-        desired_width,
-        desired_height,
-    )));
-    // 当前 egui 版本仅支持 OuterPosition；OuterPosition 会自动乘以
-    // pixels_per_point 做 DPI 缩放，因此需将物理像素坐标先转为逻辑坐标
-    let ppp = ctx.pixels_per_point();
-    let caret_x = state.caret_x as f32 / ppp;
-    let caret_y = state.caret_y as f32 / ppp;
-    // 部分应用（如 Chromium）的 collapsed range 高度可能不准确，
-    // 因此至少按一行文本高度预留净空
-    let caret_h = (state.caret_h as f32 / ppp).max(16.0);
-    let gap = 6.0;
-
-    let (pos_x, pos_y) = clamp_window_position(
-        get_screen_rect(frame),
-        caret_x,
-        caret_y,
-        caret_h,
-        desired_width,
-        desired_height,
-        gap,
-    );
-
-    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(pos_x, pos_y)));
-    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-}
-
-/// 防止候选窗越界：y 方向优先下方，放不下则放上方，仍放不下时选空间
-/// 更大的一侧；x 方向夹回工作区内。
-#[allow(clippy::too_many_arguments)]
-fn clamp_window_position(
-    screen: Option<Rect>,
-    caret_x: f32,
-    caret_y: f32,
-    caret_h: f32,
-    logical_w: f32,
-    logical_h: f32,
-    gap: f32,
-) -> (f32, f32) {
-    // 默认显示在光标下方
-    let mut pos_y = caret_y + gap;
-    let Some(screen) = screen else {
-        return (caret_x, pos_y);
-    };
-
-    if pos_y + logical_h > screen.max.y {
-        pos_y = caret_y - caret_h - logical_h - gap;
-        if pos_y < screen.min.y {
-            // 上下都放不下，选择空间更大的一侧
-            let space_below = screen.max.y - caret_y;
-            let space_above = caret_y - caret_h - screen.min.y;
-            pos_y = if space_below >= space_above {
-                screen.max.y - logical_h
-            } else {
-                screen.min.y
-            };
-        }
-    }
-
-    let mut pos_x = caret_x;
-    if pos_x + logical_w > screen.max.x {
-        pos_x = screen.max.x - logical_w;
-    }
-    pos_x = pos_x.max(screen.min.x);
-    (pos_x, pos_y)
 }
 
 /// 第一行：选中词 + LLM 整句补全 ghost text。
@@ -734,7 +898,7 @@ fn render_candidate_cell(
     show_label: bool,
     font_size: u32,
     colors: &theme::Palette,
-) -> eframe::egui::InnerResponse<()> {
+) -> InnerResponse<()> {
     let (tc, _lc, bg) = item_colors(is_selected, colors);
     {
         let number_row_height = ui
@@ -843,6 +1007,18 @@ fn collect_monitors(frame: &Frame) -> MonitorRects {
         .collect()
 }
 
+/// 隐藏中英模式徽标（"开始输入"/焦点离开的公共语义），返回徽标此前是否
+/// 可见。徽标可见说明窗口处于徽标形态，形态切换需强制重发窗口命令
+/// （重置去重状态）；本就不可见时窗口已在 Hidden/候选形态，无额外动作。
+fn hide_indicator(s: &mut AppState) -> bool {
+    let was_visible = s.indicator.visible;
+    if was_visible {
+        s.indicator.visible = false;
+        s.sent = WindowSent::Unknown;
+    }
+    was_visible
+}
+
 /// 应用一条 UI 命令到共享状态，返回是否需要重绘。
 /// 命令仅在窗口可见（或刚显示/退出）时触发重绘，避免隐藏时频繁刷新。
 fn apply_ui_command(s: &mut AppState, cmd: UiCommand) -> bool {
@@ -870,7 +1046,7 @@ fn apply_ui_command(s: &mut AppState, cmd: UiCommand) -> bool {
             s.selected_index = selected_index.min(s.candidates.len().saturating_sub(1));
             s.expanded = expanded;
             // 开始输入：隐藏中英模式徽标（切换时再现）
-            s.indicator.visible = false;
+            hide_indicator(s);
             should_repaint = true;
         }
         UiCommand::SetCandidateWindowSettings(cw) => {
@@ -907,12 +1083,12 @@ fn apply_ui_command(s: &mut AppState, cmd: UiCommand) -> bool {
         UiCommand::HideCandidates | UiCommand::CommitText(_) => {
             s.visible = false;
             // 上屏同样属于"开始输入"：隐藏中英模式徽标。
-            // 徽标可见时必须重绘（其 deferred viewport 的画面需消失）；
-            // 徽标本就不可见时恢复旧的"候选窗隐藏不重绘"语义，避免
-            // 每次整句上屏/收起都多一次全量重绘
-            let hid_indicator = s.indicator.visible;
-            s.indicator.visible = false;
-            should_repaint = hid_indicator;
+            // 重绘条件：窗口当前任一可见形态（候选：初始值 s.visible；徽标：
+            // hide_indicator 返回值）。去重后的渲染循环不再自持续（旧实现
+            // 显示分支每帧重发命令、每条命令自我触发重绘，恰好掩盖了这里
+            // 不重绘的问题）——隐藏必须显式请求一帧，否则停放命令永远无法
+            // 下发，窗口冻结在最后的候选画面（2026-10-27 空格上屏缺陷）
+            should_repaint |= hide_indicator(s);
             clear_completion(s);
         }
         UiCommand::ShowModeIndicator {
@@ -950,10 +1126,9 @@ fn apply_ui_command(s: &mut AppState, cmd: UiCommand) -> bool {
                 s.indicator.english = english;
             }
             s.indicator.visible = true;
-            // 强制下一帧重新下发一次 viewport 命令：Show 是新焦点会话/新
-            // viewport 的起点，此前的下发状态对它无效（否则新建窗口可能
-            // 停在系统默认位置）
-            s.indicator.sent = IndicatorSent::Unknown;
+            // 强制下一帧重新下发一次窗口命令：Show 是新焦点会话的起点，
+            // 此前的下发状态（可能停放在屏外）对它无效
+            s.sent = WindowSent::Unknown;
             should_repaint = true;
         }
         UiCommand::HideModeIndicator { invalidate_caret } => {
@@ -967,10 +1142,8 @@ fn apply_ui_command(s: &mut AppState, cmd: UiCommand) -> bool {
                 // daemon 平台层按"聚焦连接"仲裁丢弃（见 windows_tsf/mod.rs）
                 s.indicator.has_caret = false;
             }
-            if s.indicator.visible {
-                s.indicator.visible = false;
-                should_repaint = true;
-            }
+            // 窗口从徽标形态退出：强制重发一次停放命令（见 hide_indicator）
+            should_repaint |= hide_indicator(s);
         }
         UiCommand::SetInputMode(english) | UiCommand::SetInputModeTransient(english) => {
             // 仅同步徽标字样，不改显隐：重显由切换实例自身的
@@ -978,8 +1151,8 @@ fn apply_ui_command(s: &mut AppState, cmd: UiCommand) -> bool {
             // 跨进程模式同步不带光标信息，若在此基于可能过期的 has_caret
             // 重显，徽标会在旧窗口的过期光标位置闪现/停留（评审 P2 修复）
             s.indicator.english = english;
-            // 徽标当前可见时字样变化必须重绘：deferred viewport 仅在对自身
-            // 请求重绘时才刷新，否则旧"中/英"字样一直停留在屏幕上
+            // 徽标当前可见时字样变化必须重绘，否则旧"中/英"字样一直停留
+            // 在屏幕上（窗口内容不随命令自动刷新）
             should_repaint = s.indicator.visible;
         }
         UiCommand::Completion {
@@ -998,6 +1171,7 @@ fn apply_ui_command(s: &mut AppState, cmd: UiCommand) -> bool {
         }
         UiCommand::Exit => {
             s.should_exit = true;
+            s.exiting.store(true, Ordering::SeqCst);
             should_repaint = true;
         }
         _ => {}
@@ -1016,33 +1190,53 @@ fn clear_completion(s: &mut AppState) {
 mod tests {
     use super::*;
     use black_hole_shared::InputContext;
-    use eframe::egui::RawInput;
 
     /// 构造仅含定位信息的上下文
     fn ctx_at(x: i32, y: i32) -> InputContext {
         InputContext::caret(x, y, 20)
     }
 
-    /// 跑一次徽标 viewport 的 pass，返回该 pass 下发的 viewport 命令。
-    /// 测试在 ROOT pass 内渲染，命令因此记在 ROOT 上——去重行为与命令落在
-    /// 哪个 viewport 无关，故此处断言有效（egui 自身也可能为 ROOT 追加
-    /// 命令，故断言只看本模块关心的两类命令）。
-    fn badge_commands_per_pass(
-        indicator: &mut IndicatorState,
-        monitors: &MonitorRects,
-    ) -> Vec<ViewportCommand> {
-        let ctx = Context::default();
-        let mut output = ctx.run_ui(RawInput::default(), |ui| {
-            render_mode_indicator(indicator, Theme::Light, monitors, ui);
-        });
-        let commands = output
-            .viewport_output
-            .get(&ViewportId::ROOT)
-            .map_or_else(Vec::new, |v| v.commands.clone());
-        // 绘制文字会产生字体纹理增量；epaint 要求 drop 前消费或清空它，
-        // 否则 panic（真实运行时由 eframe 上传后清空）
-        output.textures_delta.clear();
-        commands
+    /// 常规 ShowModeIndicator：携带光标位置、作废旧光标、中文
+    fn show_badge(x: i32, y: i32) -> UiCommand {
+        UiCommand::ShowModeIndicator {
+            context: Some(ctx_at(x, y)),
+            invalidate_caret: true,
+            english: Some(false),
+        }
+    }
+
+    /// ShowCandidates：单项候选"你好"，光标 (100, 200)
+    fn show_candidates() -> UiCommand {
+        UiCommand::ShowCandidates {
+            code: "nh".into(),
+            candidates: vec![Candidate {
+                text: "你好".into(),
+                comment: None,
+                score: 0,
+            }],
+            selected_index: 0,
+            context: ctx_at(100, 200),
+            expanded: false,
+        }
+    }
+
+    /// 调用 sync_window_commands 的便捷包装（ppp=1、无屏幕夹取；候选形态
+    /// 用固定估算尺寸），同步结果写回 `s.sent`，返回本帧下发的命令
+    fn window_commands_per_pass(s: &mut AppState) -> Vec<ViewportCommand> {
+        let (sent, cmds) = sync_window_commands(
+            &s.indicator,
+            if s.visible && !s.candidates.is_empty() {
+                Some((s.caret_x, s.caret_y, s.caret_h, 520.0, 106.0))
+            } else {
+                None
+            },
+            &s.monitors,
+            1.0,
+            None,
+            s.sent,
+        );
+        s.sent = sent;
+        cmds
     }
 
     /// 本次 pass 下发的位置命令
@@ -1159,14 +1353,7 @@ mod tests {
         // Show(Some) → Hide(invalidate=true)（焦点失效）→ SetInputMode：
         // 光标已作废，模式同步（仅同步字样）不得在旧窗口位置重显
         let mut s = AppState::default();
-        apply_ui_command(
-            &mut s,
-            UiCommand::ShowModeIndicator {
-                context: Some(ctx_at(100, 200)),
-                invalidate_caret: true,
-                english: Some(false),
-            },
-        );
+        apply_ui_command(&mut s, show_badge(100, 200));
         apply_ui_command(
             &mut s,
             UiCommand::HideModeIndicator {
@@ -1184,14 +1371,7 @@ mod tests {
         // 焦点仍在输入，光标保留；SetInputMode 仅同步字样不改显隐（重显由
         // 切换实例显式 Show 驱动），显式 Show 在原光标处重显
         let mut s = AppState::default();
-        apply_ui_command(
-            &mut s,
-            UiCommand::ShowModeIndicator {
-                context: Some(ctx_at(100, 200)),
-                invalidate_caret: true,
-                english: Some(false),
-            },
-        );
+        apply_ui_command(&mut s, show_badge(100, 200));
         apply_ui_command(
             &mut s,
             UiCommand::HideModeIndicator {
@@ -1231,28 +1411,8 @@ mod tests {
         // 打字（ShowCandidates）与上屏（CommitText）均属于"开始输入"：
         // 徽标隐藏；CommitText 不作废光标（焦点仍在输入）
         let mut s = AppState::default();
-        apply_ui_command(
-            &mut s,
-            UiCommand::ShowModeIndicator {
-                context: Some(ctx_at(100, 200)),
-                invalidate_caret: true,
-                english: Some(false),
-            },
-        );
-        apply_ui_command(
-            &mut s,
-            UiCommand::ShowCandidates {
-                code: "nh".into(),
-                candidates: vec![Candidate {
-                    text: "你好".into(),
-                    comment: None,
-                    score: 0,
-                }],
-                selected_index: 0,
-                context: ctx_at(100, 200),
-                expanded: false,
-            },
-        );
+        apply_ui_command(&mut s, show_badge(100, 200));
+        apply_ui_command(&mut s, show_candidates());
         assert_indicator(&s, false, true, line!());
         apply_ui_command(&mut s, UiCommand::CommitText("你好".into()));
         assert_indicator(&s, false, true, line!());
@@ -1260,23 +1420,16 @@ mod tests {
 
     #[test]
     fn badge_sends_viewport_commands_only_on_change() {
-        // Show 后首帧必须下发（新建 viewport 不能停在系统默认位置），此后
-        // 状态未变时不得再发：send_viewport_cmd 会对当前 viewport 无条件
-        // 请求重绘，每帧重发会让徽标窗口持续自我触发重绘而永不空闲
+        // Show 后首帧必须下发（窗口不能停留在隐藏/旧状态），此后状态未变
+        // 不得再发：send_viewport_cmd 每条都会自我触发重绘，逐帧重发会让
+        // 窗口永不空闲
         let mut s = AppState::default();
-        apply_ui_command(
-            &mut s,
-            UiCommand::ShowModeIndicator {
-                context: Some(ctx_at(100, 200)),
-                invalidate_caret: true,
-                english: Some(false),
-            },
-        );
-        assert_eq!(s.indicator.sent, IndicatorSent::Unknown, "line {}", line!());
+        apply_ui_command(&mut s, show_badge(100, 200));
+        assert_eq!(s.sent, WindowSent::Unknown, "line {}", line!());
 
-        let first = badge_commands_per_pass(&mut s.indicator, &Vec::new());
+        let first = window_commands_per_pass(&mut s);
         assert!(
-            matches!(s.indicator.sent, IndicatorSent::Shown(..)),
+            matches!(s.sent, WindowSent::Badge { .. }),
             "line {}",
             line!()
         );
@@ -1285,7 +1438,7 @@ mod tests {
         assert_eq!(first_pos.len(), 1, "line {}", line!());
 
         // 状态未变：不得再下发任何位置/显隐命令
-        let idle = badge_commands_per_pass(&mut s.indicator, &Vec::new());
+        let idle = window_commands_per_pass(&mut s);
         assert!(positions(&idle).is_empty(), "line {}", line!());
         assert!(visibilities(&idle).is_empty(), "line {}", line!());
 
@@ -1296,31 +1449,24 @@ mod tests {
                 context: ctx_at(300, 400),
             },
         );
-        let moved = badge_commands_per_pass(&mut s.indicator, &Vec::new());
+        let moved = window_commands_per_pass(&mut s);
         let moved_pos = positions(&moved);
         assert_eq!(moved_pos.len(), 1, "line {}", line!());
         assert!(moved_pos[0].y > first_pos[0].y, "line {}", line!());
         assert_eq!(visibilities(&moved), vec![true], "line {}", line!());
 
-        let idle = badge_commands_per_pass(&mut s.indicator, &Vec::new());
+        let idle = window_commands_per_pass(&mut s);
         assert!(positions(&idle).is_empty(), "line {}", line!());
     }
 
     #[test]
     fn badge_reshows_after_hide_even_at_same_position() {
-        // 隐藏后 viewport 会被关闭（下一次 Show 是新建窗口），因此再次 Show
-        // 必须重新下发一次——即使光标位置与上次完全相同，去重状态也不能
-        // 让它停在系统默认位置
+        // 隐藏期间可能没有帧运行（下发状态未同步），再次 Show 必须重置为
+        // Unknown 强制重发——即使光标位置与上次完全相同，否则窗口停留在
+        // 隐藏形态
         let mut s = AppState::default();
-        apply_ui_command(
-            &mut s,
-            UiCommand::ShowModeIndicator {
-                context: Some(ctx_at(100, 200)),
-                invalidate_caret: true,
-                english: Some(false),
-            },
-        );
-        assert!(!positions(&badge_commands_per_pass(&mut s.indicator, &Vec::new())).is_empty());
+        apply_ui_command(&mut s, show_badge(100, 200));
+        assert!(!positions(&window_commands_per_pass(&mut s)).is_empty());
 
         apply_ui_command(
             &mut s,
@@ -1328,24 +1474,14 @@ mod tests {
                 invalidate_caret: true,
             },
         );
-        // Hide 不改写下发状态（重发由 Show 触发）
-        assert!(
-            matches!(s.indicator.sent, IndicatorSent::Shown(..)),
-            "line {}",
-            line!()
-        );
+        // Hide 同样重置去重状态（可能没有帧运行，停放命令由下一帧下发）；
+        // 重发因此必然发生，与 Show 的重置互为冗余兜底
+        assert_eq!(s.sent, WindowSent::Unknown, "line {}", line!());
 
         // 与上次完全相同的位置：仍必须重发
-        apply_ui_command(
-            &mut s,
-            UiCommand::ShowModeIndicator {
-                context: Some(ctx_at(100, 200)),
-                invalidate_caret: true,
-                english: Some(false),
-            },
-        );
-        assert_eq!(s.indicator.sent, IndicatorSent::Unknown, "line {}", line!());
-        let again = badge_commands_per_pass(&mut s.indicator, &Vec::new());
+        apply_ui_command(&mut s, show_badge(100, 200));
+        assert_eq!(s.sent, WindowSent::Unknown, "line {}", line!());
+        let again = window_commands_per_pass(&mut s);
         assert_eq!(positions(&again).len(), 1, "line {}", line!());
         assert_eq!(visibilities(&again), vec![true], "line {}", line!());
     }
@@ -1364,14 +1500,14 @@ mod tests {
             },
         );
 
-        let parked = badge_commands_per_pass(&mut s.indicator, &Vec::new());
-        assert_eq!(s.indicator.sent, IndicatorSent::Parked, "line {}", line!());
+        let parked = window_commands_per_pass(&mut s);
+        assert_eq!(s.sent, WindowSent::Hidden, "line {}", line!());
         assert_eq!(visibilities(&parked), vec![false], "line {}", line!());
         let parked_pos = positions(&parked);
         assert_eq!(parked_pos.len(), 1, "line {}", line!());
         assert!(parked_pos[0].x < -1000.0, "line {}", line!());
 
-        let idle = badge_commands_per_pass(&mut s.indicator, &Vec::new());
+        let idle = window_commands_per_pass(&mut s);
         assert!(positions(&idle).is_empty(), "line {}", line!());
         assert!(visibilities(&idle).is_empty(), "line {}", line!());
     }
@@ -1381,8 +1517,7 @@ mod tests {
         // 回归：Chromium 等无系统 caret 的应用只有 TF_LC_CHANGE → UpdatePosition
         // 这一条位置来源。此后切换中英的 Show 取不到实时位置（context=None）时，
         // 同一焦点会话内必须沿用已记录的位置；若一律作废，徽标会屏外停放且再
-        // 无唤醒机会——模式切换不产生文本变化，等不到后续位置上报，用户切换
-        // 中英时看不到任何反馈（本次缺陷）
+        // 无唤醒机会——模式切换不产生文本变化，等不到后续位置上报（历史缺陷）
         let mut s = AppState::default();
         apply_ui_command(
             &mut s,
@@ -1399,7 +1534,7 @@ mod tests {
             },
         );
         assert_indicator(&s, true, true, line!());
-        let cmds = badge_commands_per_pass(&mut s.indicator, &Vec::new());
+        let cmds = window_commands_per_pass(&mut s);
         assert_eq!(visibilities(&cmds), vec![true], "line {}", line!());
         let pos = positions(&cmds);
         assert_eq!(pos.len(), 1, "line {}", line!());
@@ -1427,7 +1562,71 @@ mod tests {
             },
         );
         assert_indicator(&s, false, false, line!());
-        let cmds = badge_commands_per_pass(&mut s.indicator, &Vec::new());
+        let cmds = window_commands_per_pass(&mut s);
         assert_eq!(visibilities(&cmds), vec![false], "line {}", line!());
+    }
+
+    #[test]
+    fn commit_and_hide_request_repaint_while_window_visible() {
+        // 去重后的渲染循环不再自持续（旧实现显示分支每帧重发命令、每条
+        // 命令自我触发重绘，恰好掩盖了隐藏不重绘的问题）：窗口处于任一
+        // 可见形态时，上屏/收起必须请求重绘，否则停放命令永远无法下发，
+        // 窗口冻结在最后的候选画面（2026-10-27 空格上屏缺陷）
+        let mut s = AppState::default();
+        apply_ui_command(&mut s, show_candidates());
+        let repainted = apply_ui_command(&mut s, UiCommand::CommitText("你好".into()));
+        assert!(repainted, "line {}: 候选可见时上屏必须触发重绘", line!());
+        // 隐藏形态的停放命令由下一帧下发：sync 得到 Hidden
+        let cmds = window_commands_per_pass(&mut s);
+        assert_eq!(s.sent, WindowSent::Hidden, "line {}", line!());
+        assert_eq!(visibilities(&cmds), vec![false], "line {}", line!());
+
+        // 收起（Esc）同理
+        apply_ui_command(&mut s, show_candidates());
+        let repainted = apply_ui_command(&mut s, UiCommand::HideCandidates);
+        assert!(repainted, "line {}: 候选可见时收起必须触发重绘", line!());
+        let _cmds = window_commands_per_pass(&mut s);
+        assert_eq!(s.sent, WindowSent::Hidden, "line {}", line!());
+
+        // 徽标可见时上屏：同样必须重绘（窗口从徽标形态退出）
+        apply_ui_command(&mut s, show_badge(100, 200));
+        window_commands_per_pass(&mut s);
+        let repainted = apply_ui_command(&mut s, UiCommand::CommitText("x".into()));
+        assert!(repainted, "line {}: 徽标可见时上屏必须触发重绘", line!());
+
+        // 窗口本就完全隐藏：保持旧的"不重绘"语义
+        let repainted = apply_ui_command(&mut s, UiCommand::HideCandidates);
+        assert!(!repainted, "line {}: 全隐藏时上屏不应触发重绘", line!());
+    }
+
+    #[test]
+    fn candidates_shape_sync_and_priority_over_badge() {
+        // 候选形态：下发 InnerSize + OuterPosition + Visible(true)，状态未变
+        // 时不重发；上屏后回到隐藏形态（停放 + 不可见）。候选请求存在时
+        // 即使徽标也可见，窗口仍呈现候选形态（优先级由调用方保证：
+        // candidates 参数存在即候选优先）
+        let mut s = AppState::default();
+        apply_ui_command(&mut s, show_candidates());
+        assert!(s.visible, "line {}", line!());
+
+        let first = window_commands_per_pass(&mut s);
+        assert!(
+            matches!(s.sent, WindowSent::Candidates { .. }),
+            "line {}",
+            line!()
+        );
+        assert_eq!(visibilities(&first), vec![true], "line {}", line!());
+        assert!(matches!(first[0], ViewportCommand::InnerSize(_)));
+        assert_eq!(positions(&first).len(), 1, "line {}", line!());
+
+        // 状态未变：不再下发
+        let idle = window_commands_per_pass(&mut s);
+        assert!(idle.is_empty(), "line {}", line!());
+
+        // 上屏：回到隐藏形态
+        apply_ui_command(&mut s, UiCommand::CommitText("你好".into()));
+        let hidden = window_commands_per_pass(&mut s);
+        assert_eq!(s.sent, WindowSent::Hidden, "line {}", line!());
+        assert_eq!(visibilities(&hidden), vec![false], "line {}", line!());
     }
 }
