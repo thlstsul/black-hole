@@ -1,4 +1,4 @@
-use super::caret::get_candidate_position;
+use super::caret::{get_candidate_position, report_caret_after_composition_end};
 use super::service::BlackHoleTextService;
 use super::{ServiceInner, lock_service, safe_com, send_ui_command_inner, unadvise_sink_pair};
 use black_hole_shared::{InputContext, SchemeResult, UiCommand};
@@ -158,6 +158,8 @@ pub(crate) fn apply_result(
                 };
                 if let Some(composition) = composition {
                     let _ = unsafe { composition.EndComposition(ec) };
+                    // 选区仍留在原位：补报当前光标，徽标后续 Show 不沿用合成起点
+                    report_caret_after_composition_end(ec, ctx, &inner_arc);
                 }
                 return Ok(());
             }
@@ -235,10 +237,13 @@ pub(crate) fn apply_result(
                     set_caret_to_range_end(ec, ctx, &range);
                     Ok(())
                 })();
-                // 直插文本（无合成）：文档已变化，一并清空光标位置并作废缓存
+                // 直插文本（无合成）：文档已变化，作废缓存
                 let mut inner = lock_service(&inner_arc);
                 inner.last_caret_pos = None;
                 inner.context_version += 1;
+                drop(inner);
+                // 选区已由 set_caret_to_range_end 落到插入文本末尾：补报当前光标
+                report_caret_after_composition_end(ec, ctx, &inner_arc);
                 return Ok(());
             };
 
@@ -257,6 +262,8 @@ pub(crate) fn apply_result(
                 inner.take_layout_sink()
             };
             unadvise_sink_pair(pending);
+            // 选区已由 set_caret_to_range_end 落到插入文本末尾：补报当前光标
+            report_caret_after_composition_end(ec, ctx, &inner_arc);
         }
         SchemeResult::Cancelled => {
             // 取消输入（Esc / cancel 绑定）：结束进行中的合成（清空行内编码）
@@ -337,6 +344,10 @@ impl CommitCompositionEditSession_Impl {
 
             let pending = lock_service(&self.inner_arc).clear_composition();
             unadvise_sink_pair(pending);
+            // 选区已由 SetSelection 落到保留文本末尾：补报当前光标
+            if let Some(ctx) = ctx.as_ref() {
+                report_caret_after_composition_end(ec, ctx, &self.inner_arc);
+            }
         }
 
         Ok(())
@@ -356,9 +367,13 @@ impl ITfEditSession_Impl for CancelCompositionEditSession_Impl {
 
 impl CancelCompositionEditSession_Impl {
     fn do_edit_session_body(&self, ec: u32) -> Result<()> {
-        // 仅需 composition：layout sink 的反注册由 clear_composition 返回的
-        // 配对（unadvise_sink_pair）在锁外完成，无需外部传入 context
-        let composition = lock_service(&self.inner_arc).composition.clone();
+        // 取 composition 与 context：补报光标需要 context（守卫 + 查询），
+        // layout sink 的反注册由 clear_composition 返回的配对
+        // （unadvise_sink_pair）在锁外完成
+        let (composition, ctx) = {
+            let inner = lock_service(&self.inner_arc);
+            (inner.composition.clone(), inner.context.clone())
+        };
 
         if let Some(comp) = composition {
             let _ = (|| -> Result<()> {
@@ -370,6 +385,10 @@ impl CancelCompositionEditSession_Impl {
 
             let pending = lock_service(&self.inner_arc).clear_composition();
             unadvise_sink_pair(pending);
+            // 取消后选区回到原位：补报当前光标，徽标不沿用合成起点
+            if let Some(ctx) = ctx.as_ref() {
+                report_caret_after_composition_end(ec, ctx, &self.inner_arc);
+            }
         }
 
         Ok(())

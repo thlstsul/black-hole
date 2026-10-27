@@ -1,22 +1,30 @@
 use super::auto_switch::apply_auto_mode_toggle;
 use super::caret::{
-    get_caret_position_via_gui_thread_info, read_surrounding_text, truncate_for_log,
+    get_caret_position_via_gui_thread_info, get_selection_caret_position, read_surrounding_text,
+    truncate_for_log,
 };
 use super::commit::apply_result;
-use super::{ServiceInner, lock_service, no_active_composition, safe_com, try_reconnect_ipc};
-use crate::ipc::{IpcRequest, read_response, send_request_buf};
-use black_hole_shared::{InputContext, KeyEvent, KeyState, Modifiers, suggest_input_mode};
+use super::{
+    ServiceInner, lock_service, no_active_composition, safe_com, send_ui_command_inner,
+    try_reconnect_ipc,
+};
+use crate::ipc::{IpcRequest, IpcResponse, read_response, send_request_buf};
+use black_hole_shared::{
+    InputContext, KeyEvent, KeyState, Modifiers, UiCommand, suggest_input_mode,
+};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tracing::{debug, error, warn};
 use windows::Win32::Foundation::{E_UNEXPECTED, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN,
     VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
-use windows::Win32::UI::TextServices::{ITfEditSession, ITfEditSession_Impl};
-use windows_core::{BOOL, Error, Result, implement};
+use windows::Win32::UI::TextServices::{
+    ITfComposition, ITfContext, ITfEditSession, ITfEditSession_Impl,
+};
+use windows_core::{BOOL, Error, Interface, Result, implement};
 
 /// 语境变更判定：读取窗口（不持锁执行 TSF 读取）前后 context_version 不等即
 /// 视为读取期间发生了合成/焦点等语境变更，本次读取的快照已过期。
@@ -189,7 +197,195 @@ pub(crate) fn handle_key_event_with_reconnect(
     handle_key_event_internal(service, ec, &key_event, auto_switched)
 }
 
+/// 徽标跟随光标的成对收尾：缓存写入与 UpdatePosition 发送在同一处完成。
+/// 各退出路径（自动切换提前返回、IPC 失败、正常上屏）锁释放后统一调用，
+/// 避免判重时已写缓存、通知却被提前返回丢弃的破窗（去重按坐标比对，
+/// 丢失的位移通知不会在后续按键中自动补发）。须在释放 inner 锁后调用。
+fn flush_caret_update(
+    service: &Arc<Mutex<ServiceInner>>,
+    caret_update: &mut Option<InputContext>,
+    fresh_pos: Option<(i32, i32, i32)>,
+) {
+    if let Some(context) = caret_update.take() {
+        if let Some(pos) = fresh_pos {
+            lock_service(service).last_caret_pos = Some(pos);
+        }
+        send_ui_command_inner(service, UiCommand::UpdatePosition { context });
+    }
+}
+
+/// 按键处理第一步：持锁快照 ServiceInner 的语境相关字段（作为不持锁 TSF
+/// 读取前的基线，entry_version 与 context_version 配对供重试判定）。
+struct KeyEventSnapshot {
+    ctx: ITfContext,
+    composition: Option<ITfComposition>,
+    last_caret_pos: Option<(i32, i32, i32)>,
+    entry_version: u64,
+}
+
+fn snapshot_service(service: &Arc<Mutex<ServiceInner>>) -> Result<KeyEventSnapshot> {
+    let inner = lock_service(service);
+    let ctx = inner.context.clone().ok_or(E_UNEXPECTED)?;
+    Ok(KeyEventSnapshot {
+        composition: inner.composition.clone(),
+        last_caret_pos: inner.last_caret_pos,
+        entry_version: inner.context_version,
+        ctx,
+    })
+}
+
+/// 按键处理第二步：锁外 TSF 采样（GetSelection/GetText 可能触发回调重入，
+/// 不持锁执行，避免阻塞键盘钩子/语言栏/daemon IPC 等同样竞争 ServiceInner
+/// 的路径）。
+///
+/// 徽标跟随光标：无合成（徽标可见态）时每键刷新一次光标位置。候选窗位置由
+/// 合成路径每键上报（commit.rs），徽标此前仅靠 TF_LC_CHANGE（布局变化）与
+/// 聚焦补报两个来源——方向键移动光标不产生布局变化，徽标会停在原位。此处
+/// 与候选窗对齐为每键刷新。周围文本（整句补全上下文与自动切换评估共用）：
+/// 语境未知（无文本存储 / 虚拟化编辑器读不出内容）时前/后文为 None，评估方
+/// 按无文本跳过（宁缺毋滥）。
+struct TsfSample {
+    no_composition: bool,
+    fresh_pos: Option<(i32, i32, i32)>,
+    /// 前/后文任一非空即视为有上下文（供 SetContext 与自动切换评估共用）
+    surrounding: Option<(Option<String>, Option<String>)>,
+    context_known: bool,
+}
+
+fn sample_tsf(ec: u32, ctx: &ITfContext, composition: &Option<ITfComposition>) -> TsfSample {
+    let no_composition = no_active_composition(composition);
+    let fresh_pos = if no_composition {
+        get_selection_caret_position(ec, ctx, composition.as_ref()).ok()
+    } else {
+        None
+    };
+    let (preceding_text, following_text, context_known) =
+        read_surrounding_text(ec, ctx, composition.as_ref());
+    let surrounding = if preceding_text.is_some() || following_text.is_some() {
+        Some((preceding_text, following_text))
+    } else {
+        None
+    };
+    TsfSample {
+        no_composition,
+        fresh_pos,
+        surrounding,
+        context_known,
+    }
+}
+
+impl TsfSample {
+    /// 合并随 KeyEvent 发送的上下文（供整句补全），省去独立 SetContext 的
+    /// 额外一轮写+解析，按键路径单请求单响应。坐标取值优先级：本次锁外采样
+    /// 的 TSF 坐标（与徽标收到的一致）→ 布局缓存 last_caret_pos
+    /// （ITfContextView::GetTextExt，可靠）→ 实时 GetGUIThreadInfo 查询
+    /// （基于 GetForegroundWindow，跨进程场景可能过期/错误，故仅兜底）。
+    /// TSF 文本存储不可用的应用（VSCode 虚拟化编辑器、纯 IMM32 如 Zed）无
+    /// surrounding，返回 None，整句补全按无上下文处理——与自动切换一致
+    /// "宁缺毋滥"，不走 UIA 屏幕阅读文本通道（污染不可靠）。
+    fn merged_context(&self, last_caret_pos: Option<(i32, i32, i32)>) -> Option<InputContext> {
+        let (preceding_text, following_text) = self.surrounding.as_ref()?;
+        let (caret_x, caret_y, caret_h) = self
+            .fresh_pos
+            .or(last_caret_pos)
+            .or_else(|| get_caret_position_via_gui_thread_info().ok())?;
+        Some(InputContext {
+            caret_x,
+            caret_y,
+            caret_h,
+            preceding_text: preceding_text.clone(),
+            following_text: following_text.clone(),
+        })
+    }
+}
+
+/// 徽标跟随光标判重：位置未变时跳过上报（去重），只在移动后才发
+/// UpdatePosition；徽标隐藏期间（上屏后未重显）同样记录：下一次 Show 直接
+/// 就位。须在重加锁后调用（与 last_caret_pos 缓存比对）。
+fn caret_update_for(
+    last_caret_pos: Option<(i32, i32, i32)>,
+    fresh_pos: Option<(i32, i32, i32)>,
+) -> Option<InputContext> {
+    let pos = fresh_pos?;
+    if last_caret_pos == Some(pos) {
+        return None;
+    }
+    Some(InputContext::caret(pos.0, pos.1, pos.2))
+}
+
+/// 自动切换评估结果：Switched 表示命中建议并完成切换收尾（本次按键放行给
+/// 应用，英文直输）；Continue 归还锁，按键继续送入引擎。
+enum AutoSwitchOutcome<'a> {
+    Continue(MutexGuard<'a, ServiceInner>),
+    Switched,
+}
+
+/// 根据光标周围文本自动切换中英模式（中文→英文方向）。仅当开关开启且无进行
+/// 中的合成（GetRange 失败视为无合成）时评估；命中建议则切换并复用手动切换
+/// 收尾。Switched 路径在内部释放锁并完成光标成对收尾，调用方直接返回。
+fn evaluate_auto_switch<'a>(
+    service: &'a Arc<Mutex<ServiceInner>>,
+    mut inner: MutexGuard<'a, ServiceInner>,
+    sample: &TsfSample,
+    caret_update: &mut Option<InputContext>,
+    auto_switched: &AtomicBool,
+) -> AutoSwitchOutcome<'a> {
+    if !inner.auto_switch || !sample.no_composition {
+        return AutoSwitchOutcome::Continue(inner);
+    }
+    let Some((preceding_text, following_text)) = sample.surrounding.as_ref() else {
+        return AutoSwitchOutcome::Continue(inner);
+    };
+    let suggestion = suggest_input_mode(preceding_text.as_deref(), following_text.as_deref());
+    debug!(
+        "auto-switch eval (中→英): preceding={:?} following={:?} suggestion={:?}",
+        preceding_text.as_deref().map(truncate_for_log),
+        following_text.as_deref().map(truncate_for_log),
+        suggestion
+    );
+    let current = inner.mode_switch.is_english();
+    // 消费"延迟手动锁定"：钩子路径手动切换（Ctrl）因缓存门控失败未能即时
+    // lock_manual 时，以本次实时采样到的语境建议作基线锁定，保护手动切换
+    // 不被随后的中→英自动切换立即撤销。
+    if inner.pending_manual_lock {
+        inner.auto_mode.lock_manual(suggestion);
+        inner.pending_manual_lock = false;
+    }
+    let Some(target) = inner.auto_mode.evaluate(suggestion, current) else {
+        return AutoSwitchOutcome::Continue(inner);
+    };
+    // evaluate 已确认目标与当前不同，set_english 必然产生切换
+    inner.mode_switch.set_english(target);
+    auto_switched.store(true, Ordering::SeqCst);
+    // 收尾函数会重新获取 inner 锁，先释放再调用（同 service.rs 既有模式）；
+    // 光标刷新同样成对收尾后再切换，提前返回不丢通知
+    drop(inner);
+    flush_caret_update(service, caret_update, sample.fresh_pos);
+    apply_auto_mode_toggle(service, target);
+    AutoSwitchOutcome::Switched
+}
+
+/// 按键请求单请求单响应发送（帧协议，缓冲复用零分配）。
+fn send_key_event(
+    conn: &mut super::IpcConnection,
+    key_event: &KeyEvent,
+    context: Option<InputContext>,
+) -> Result<IpcResponse> {
+    let request = IpcRequest::KeyEvent {
+        key: key_event.clone(),
+        context,
+    };
+    send_request_buf(&mut conn.writer, &request, &mut conn.send_buf)
+        .and_then(|_| read_response(&mut conn.reader, &mut conn.resp_buf))
+        .map_err(|_| E_UNEXPECTED.into())
+}
+
 /// Internal key event handling logic (assumes connection exists).
+///
+/// 快照重试语义：不持锁 TSF 读取窗口内可能发生合成/焦点等语境变更导致快照
+/// 过期，有界重试一次；重试后版本仍变化时接受第二次快照继续消费——
+/// OnTestKeyDown 已对同一按键承诺消费，放行（BOOL(0)）会让应用重投按键导致
+/// 原始字符泄漏/丢键，宁接受窄竞态窗口内的近似快照（见 should_retry_read）。
 fn handle_key_event_internal(
     service: &Arc<Mutex<ServiceInner>>,
     ec: u32,
@@ -197,134 +393,71 @@ fn handle_key_event_internal(
     auto_switched: &AtomicBool,
 ) -> Result<()> {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        // 读取窗口（不持锁 TSF 读取）内可能发生合成/焦点等语境变更，导致快照
-        // 过期。有界重试一次：以新快照重新读取；重试后版本仍变化时接受第二次
-        // 快照继续处理——OnTestKeyDown 已对同一按键返回"IME 将消费"，放行
-        // （BOOL(0)）会让应用重新投递按键导致原始字符泄漏/丢键，宁接受窄竞态
-        // 窗口内的近似快照继续消费（见 should_retry_read）。
         let mut retried = false;
-        'read: loop {
-            let inner = lock_service(service);
-            let ctx = inner.context.clone().ok_or(E_UNEXPECTED)?;
-            let composition = inner.composition.clone();
-            let last_caret_pos = inner.last_caret_pos;
-            let entry_version = inner.context_version;
-            // TSF 读取（GetSelection/GetText）可能触发回调重入，不持锁执行，
-            // 避免阻塞键盘钩子/语言栏/daemon IPC 等同样竞争 ServiceInner 的路径
-            drop(inner);
+        loop {
+            let snapshot = snapshot_service(service)?;
+            let mut sample = sample_tsf(ec, &snapshot.ctx, &snapshot.composition);
 
-            // 读取光标周围文本（整句补全上下文与自动切换评估共用），供 SetContext
-            // 与自动切换评估消费；语境未知（无文本存储 / 虚拟化编辑器读不出
-            // 内容）时前/后文为 None，评估方按无文本跳过（宁缺毋滥）。
-            let (preceding_text, following_text, context_known) =
-                read_surrounding_text(ec, &ctx, composition.as_ref());
-
-            // 重新加锁：继续走消费 surrounding 的路径。
             let mut inner = lock_service(service);
-            if should_retry_read(entry_version, inner.context_version, retried) {
+            if should_retry_read(snapshot.entry_version, inner.context_version, retried) {
                 retried = true;
-                continue 'read;
+                continue;
             }
-            // 语境未知（无文本存储/虚拟化编辑器）：置位"应用不可读"粘性标记，
-            // 禁用后续自动切换评估（含英→中路径的逐键探测会话）
-            if !context_known {
+            // context 指针守卫（同 caret.rs 既有写缓存路径）：锁外采样窗口内
+            // OnSetFocus/OnPopContext 可能已覆写/清空 inner.context（清空不
+            // bump context_version，重试判定拦不住）——旧窗口/失焦文档的坐标
+            // 不得写入缓存或推给 UI。只丢弃坐标，按键仍继续消费
+            // （OnTestKeyDown 已承诺消费）。
+            if !inner
+                .context
+                .as_ref()
+                .is_some_and(|c| c.as_raw() == snapshot.ctx.as_raw())
+            {
+                sample.fresh_pos = None;
+            }
+            // 语境未知（无文本存储/虚拟化编辑器）：置位粘性标记，禁用后续自动切换评估
+            if !sample.context_known {
                 inner.auto_switch_no_text = true;
             }
-            // 重试后仍变化（版本不一致且已重试过）：接受第二次快照继续正常
-            // 流程——OnTestKeyDown 已对同一按键返回"IME 将消费"，放行
-            // （BOOL(0)）会让应用重新投递按键导致原始字符泄漏/丢键；窄竞态
-            // 窗口内第二次快照近似当前状态，继续处理比放行更安全。
-            // 前文/后文任一非空即视为有上下文（供 SetContext 与自动切换评估共用）
-            let surrounding = if preceding_text.is_some() || following_text.is_some() {
-                Some((preceding_text, following_text))
-            } else {
-                None
+
+            // 徽标跟随光标判重（成对收尾见 flush_caret_update）
+            let mut caret_update = caret_update_for(inner.last_caret_pos, sample.fresh_pos);
+
+            let mut inner = match evaluate_auto_switch(
+                service,
+                inner,
+                &sample,
+                &mut caret_update,
+                auto_switched,
+            ) {
+                AutoSwitchOutcome::Switched => return Ok(()),
+                AutoSwitchOutcome::Continue(inner) => inner,
             };
 
-            // 根据光标周围文本自动切换中英模式（中文→英文方向）。
-            // 仅当开关开启且无进行中的合成（GetRange 失败视为无合成）时评估；
-            // 命中建议则切换并复用手动切换收尾，本次按键不再送入引擎，
-            // 由 OnKeyDown 依据 auto_switched 标志放行给应用（英文直输）。
-            if inner.auto_switch {
-                let no_composition = no_active_composition(&composition);
-                if no_composition && let Some((preceding_text, following_text)) = &surrounding {
-                    let suggestion =
-                        suggest_input_mode(preceding_text.as_deref(), following_text.as_deref());
-                    debug!(
-                        "auto-switch eval (中→英): preceding={:?} following={:?} suggestion={:?}",
-                        preceding_text.as_deref().map(truncate_for_log),
-                        following_text.as_deref().map(truncate_for_log),
-                        suggestion
-                    );
-                    let current = inner.mode_switch.is_english();
-                    // 消费"延迟手动锁定"：钩子路径手动切换（Ctrl）因缓存门控
-                    // 失败未能即时 lock_manual 时，以本次实时采样到的语境建议
-                    // 作基线锁定，保护手动切换不被随后的中→英自动切换立即撤销。
-                    if inner.pending_manual_lock {
-                        inner.auto_mode.lock_manual(suggestion);
-                        inner.pending_manual_lock = false;
-                    }
-                    if let Some(target) = inner.auto_mode.evaluate(suggestion, current) {
-                        // evaluate 已确认目标与当前不同，set_english 必然产生切换
-                        inner.mode_switch.set_english(target);
-                        auto_switched.store(true, Ordering::SeqCst);
-                        // 收尾函数会重新获取 inner 锁，先释放再调用（同 service.rs 既有模式）
-                        drop(inner);
-                        apply_auto_mode_toggle(service, target);
-                        return Ok(());
-                    }
-                }
-            }
-
-            let conn = inner.ipc_conn.as_mut().ok_or(E_UNEXPECTED)?;
-
-            // 读取光标周围文本并随 KeyEvent 合并发送（供整句补全提供上下文），
-            // 省去独立 SetContext 的额外一轮写+解析，按键路径单请求单响应。
-            // 注：TSF 文本存储不可用的应用（VSCode 虚拟化编辑器、纯 IMM32 如 Zed）
-            // 周围文本不可得，context 为 None，整句补全按无上下文处理——与
-            // 自动切换一致"宁缺毋滥"，不再走 UIA 屏幕阅读文本通道（污染不可靠，
-            // 若需恢复补全上下文应走独立的干净文档文本通道）。
-            let mut merged_ctx = None;
-            if let Some((preceding_text, following_text)) = &surrounding {
-                // 惰性查询光标坐标：仅 context 消费方需要，且仅当布局缓存缺失时
-                // 才实时查询（or_else 惰性求值，避免每键一次 GetGUIThreadInfo）。
-                // 布局缓存 last_caret_pos（ITfContextView::GetTextExt，最可靠）优先，
-                // 实时查询基于 GetForegroundWindow，跨进程场景可能返回过期/错误窗口坐标
-                if let Some((caret_x, caret_y, caret_h)) =
-                    last_caret_pos.or_else(|| get_caret_position_via_gui_thread_info().ok())
-                {
-                    merged_ctx = Some(InputContext {
-                        caret_x,
-                        caret_y,
-                        caret_h,
-                        preceding_text: preceding_text.clone(),
-                        following_text: following_text.clone(),
-                    });
-                }
-            }
-
-            let request = IpcRequest::KeyEvent {
-                key: key_event.clone(),
-                context: merged_ctx,
-            };
-            // 发送/读取失败：丢弃半死连接，让下一次按键经 ensure/try_reconnect
-            // 限频重建管道（try_reconnect_ipc 仅在 ipc_conn 为 None 时重连，
-            // 不清理会导致后续所有按键都在死连接上失败）。
-            if send_request_buf(&mut conn.writer, &request, &mut conn.send_buf).is_err() {
-                inner.ipc_conn = None;
+            if inner.ipc_conn.is_none() {
+                // 连接缺失（断线后首键）：与 IPC 失败路径同样成对收尾后返回，
+                // 管道由外层经 try_reconnect_ipc 限频重建
+                drop(inner);
+                flush_caret_update(service, &mut caret_update, sample.fresh_pos);
                 return Err(E_UNEXPECTED.into());
             }
-
-            let response = match read_response(&mut conn.reader, &mut conn.resp_buf) {
+            // 上一分支已确认连接存在
+            let conn = inner.ipc_conn.as_mut().expect("ipc_conn checked above");
+            let context = sample.merged_context(snapshot.last_caret_pos);
+            let response = match send_key_event(conn, key_event, context) {
                 Ok(resp) => resp,
                 Err(_) => {
+                    // 丢弃半死连接，下次按键经 try_reconnect_ipc 限频重建
                     inner.ipc_conn = None;
+                    drop(inner);
+                    flush_caret_update(service, &mut caret_update, sample.fresh_pos);
                     return Err(E_UNEXPECTED.into());
                 }
             };
 
             drop(inner);
-            apply_result(service.clone(), ec, &ctx, &response.into())?;
+            flush_caret_update(service, &mut caret_update, sample.fresh_pos);
+            apply_result(service.clone(), ec, &snapshot.ctx, &response.into())?;
             return Ok::<(), Error>(());
         }
     }));
@@ -334,7 +467,12 @@ fn handle_key_event_internal(
 
 #[cfg(test)]
 mod tests {
-    use super::{context_changed, should_retry_read};
+    use super::{
+        ServiceInner, TsfSample, caret_update_for, context_changed, flush_caret_update,
+        lock_service, should_retry_read,
+    };
+    use black_hole_shared::InputContext;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn context_changed_only_on_version_difference() {
@@ -355,5 +493,64 @@ mod tests {
         // 版本变化且已重试：不再重试——接受快照继续消费（OnTestKeyDown
         // 已承诺消费，放行 BOOL(0) 会让应用重投按键导致字符泄漏）
         assert!(!should_retry_read(2, 3, true));
+    }
+
+    #[test]
+    fn caret_update_only_on_position_change() {
+        let pos = Some((1, 2, 3));
+        // 位置未变：去重，跳过上报
+        assert!(caret_update_for(pos, pos).is_none());
+        // 无采样位置：不上报
+        assert!(caret_update_for(pos, None).is_none());
+        // 位置有变化（或缓存为空）：构造上报
+        let ctx = caret_update_for(pos, Some((4, 5, 6))).unwrap();
+        assert_eq!((ctx.caret_x, ctx.caret_y, ctx.caret_h), (4, 5, 6));
+        let ctx = caret_update_for(None, pos).unwrap();
+        assert_eq!((ctx.caret_x, ctx.caret_y, ctx.caret_h), (1, 2, 3));
+    }
+
+    #[test]
+    fn merged_context_prefers_fresh_pos_over_cache() {
+        let sample = TsfSample {
+            no_composition: true,
+            fresh_pos: Some((4, 5, 6)),
+            surrounding: Some((Some("ab".into()), Some("cd".into()))),
+            context_known: true,
+        };
+        let ctx = sample.merged_context(Some((1, 2, 3))).unwrap();
+        // 锁外采样的 TSF 坐标最优先，其后才是布局缓存
+        assert_eq!((ctx.caret_x, ctx.caret_y, ctx.caret_h), (4, 5, 6));
+        assert_eq!(ctx.preceding_text.as_deref(), Some("ab"));
+        assert_eq!(ctx.following_text.as_deref(), Some("cd"));
+    }
+
+    #[test]
+    fn merged_context_none_without_surrounding() {
+        // TSF 文本存储不可用（虚拟化编辑器等）：整句补全按无上下文处理
+        let sample = TsfSample {
+            no_composition: true,
+            fresh_pos: Some((4, 5, 6)),
+            surrounding: None,
+            context_known: false,
+        };
+        assert!(sample.merged_context(Some((1, 2, 3))).is_none());
+    }
+
+    #[test]
+    fn flush_caret_update_takes_once_and_writes_cache() {
+        let service = Arc::new(Mutex::new(ServiceInner::new()));
+        let mut caret_update = Some(InputContext::caret(1, 2, 3));
+        // 有采样位置：成对收尾——写缓存并消费 caret_update
+        flush_caret_update(&service, &mut caret_update, Some((1, 2, 3)));
+        assert!(caret_update.is_none(), "caret_update 应被 take 消费");
+        assert_eq!(lock_service(&service).last_caret_pos, Some((1, 2, 3)));
+        // 再次调用：take-once，不再改写缓存、不再重复上报
+        flush_caret_update(&service, &mut caret_update, Some((9, 9, 9)));
+        assert_eq!(lock_service(&service).last_caret_pos, Some((1, 2, 3)));
+        // 无采样位置：仅上报，不动缓存（缓存按坐标比对去重，不能写）
+        let mut caret_update = Some(InputContext::caret(4, 5, 6));
+        flush_caret_update(&service, &mut caret_update, None);
+        assert!(caret_update.is_none());
+        assert_eq!(lock_service(&service).last_caret_pos, Some((1, 2, 3)));
     }
 }

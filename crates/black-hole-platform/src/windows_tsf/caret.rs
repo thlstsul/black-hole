@@ -279,14 +279,11 @@ fn text_ext(ec: u32, view: &ITfContextView, range: &ITfRange) -> Option<RECT> {
     Some(rect)
 }
 
-/// Get the screen coordinates of the current caret position.
-///
-/// Uses a three-layer fallback strategy:
-/// 1. `ITfContext::GetSelection` + `GetTextExt` — official TSF method, most reliable.
-/// 2. `ITfComposition::GetRange` + `GetTextExt` — fallback when selection is unavailable.
-/// 3. `GetGUIThreadInfo` — last resort for apps (e.g. Chromium / Electron) where
-///    TSF `GetTextExt` may fail.
-pub(crate) fn get_caret_position(
+/// 仅 TSF 层的光标位置（Layer 1 选区 + Layer 2 合成串范围），不落到
+/// Layer-3 GetGUIThreadInfo 兜底。逐键徽标刷新与合成结束补报专用：兜底
+/// 坐标来自前台窗口，跨进程场景可能过期/错误，落 `last_caret_pos` 会
+/// 持续污染布局缓存（VSCode 虚拟化编辑器等 GetTextExt 不可用场景）。
+pub(crate) fn get_selection_caret_position(
     ec: u32,
     ctx: &ITfContext,
     composition: Option<&ITfComposition>,
@@ -328,8 +325,23 @@ pub(crate) fn get_caret_position(
         }
     }
 
-    // Layer 3: GetGUIThreadInfo (last resort)
-    get_caret_position_via_gui_thread_info()
+    Err(E_FAIL.into())
+}
+
+/// Get the screen coordinates of the current caret position.
+///
+/// Uses a three-layer fallback strategy:
+/// 1. `ITfContext::GetSelection` + `GetTextExt` — official TSF method, most reliable.
+/// 2. `ITfComposition::GetRange` + `GetTextExt` — fallback when selection is unavailable.
+/// 3. `GetGUIThreadInfo` — last resort for apps (e.g. Chromium / Electron) where
+///    TSF `GetTextExt` may fail.
+pub(crate) fn get_caret_position(
+    ec: u32,
+    ctx: &ITfContext,
+    composition: Option<&ITfComposition>,
+) -> Result<(i32, i32, i32)> {
+    get_selection_caret_position(ec, ctx, composition)
+        .or_else(|_| get_caret_position_via_gui_thread_info())
 }
 
 /// 候选窗锚点位置。
@@ -449,6 +461,11 @@ impl ITfEditSession_Impl for LayoutChangeEditSession_Impl {
 
         if let Ok((caret_x, caret_y, caret_h)) = get_candidate_position(ec, &ctx, comp.as_ref()) {
             let mut inner = lock_service(&self.inner_arc);
+            // 查询期间焦点可能已切换（同入口守卫）：写回前复查，不一致则丢弃
+            match &inner.context {
+                Some(c) if c.as_raw() == ctx.as_raw() => (),
+                _ => return Ok(()),
+            }
             inner.last_caret_pos = Some((caret_x, caret_y, caret_h));
             drop(inner);
 
@@ -456,8 +473,45 @@ impl ITfEditSession_Impl for LayoutChangeEditSession_Impl {
             let cmd = UiCommand::UpdatePosition { context };
             send_ui_command_inner(&self.inner_arc, cmd);
         }
-
         Ok(())
+    }
+}
+
+/// 合成结束后的光标补报：上屏/取消后选区已落到提交文本末尾（或原位），
+/// 重新查询并上报，使徽标跟随到提交后的光标位置。此前各收尾路径只把
+/// `last_caret_pos` 清成 None，UI 在切换中英的 Show 取不到实时位置时
+/// 只能沿用合成起点的旧坐标——徽标停留在了输入前的位置。
+///
+/// 查询失败（应用无文本视图/占位矩形等）时静默跳过：维持清空语义，
+/// 待后续 TF_LC_CHANGE 或按键路径上报。须在持有 `ec` 的编辑会话内调用。
+pub(crate) fn report_caret_after_composition_end(
+    ec: u32,
+    ctx: &ITfContext,
+    inner_arc: &Arc<Mutex<ServiceInner>>,
+) {
+    // 焦点一致性守卫（同 LayoutChangeEditSession）：收尾 COM 调用期间
+    // 焦点可能已切换，inner.context 被覆写/清空后，本次查询得到的旧窗口
+    // 坐标不应写入缓存或推给 UI
+    {
+        let inner = lock_service(inner_arc);
+        match &inner.context {
+            Some(c) if c.as_raw() == ctx.as_raw() => (),
+            _ => return,
+        }
+    }
+    // 仅信 TSF 层坐标：GetGUIThreadInfo 兜底基于前台窗口，落缓存会污染
+    if let Ok((caret_x, caret_y, caret_h)) = get_selection_caret_position(ec, ctx, None) {
+        let mut inner = lock_service(inner_arc);
+        // 写回前复查（收窄上面的 TOCTOU 窗口）：查询期间焦点可能已切换，
+        // 旧窗口/失焦文档坐标不得写入缓存或推给 UI
+        match &inner.context {
+            Some(c) if c.as_raw() == ctx.as_raw() => (),
+            _ => return,
+        }
+        inner.last_caret_pos = Some((caret_x, caret_y, caret_h));
+        drop(inner);
+        let context = InputContext::caret(caret_x, caret_y, caret_h);
+        send_ui_command_inner(inner_arc, UiCommand::UpdatePosition { context });
     }
 }
 
