@@ -155,8 +155,16 @@ impl Codec for PinyinCodec {
         CodecState::Accepted
     }
 
+    fn pop(&mut self) -> bool {
+        Self::pop(self)
+    }
+
     fn code(&self) -> &str {
         &self.full_input
+    }
+
+    fn full_code(&self) -> String {
+        self.syllables.join("") + &self.raw_input
     }
 
     fn reset(&mut self) {

@@ -33,10 +33,9 @@ pub fn layout_candidates_into_rows_excluding(
             continue;
         }
         let w = estimate_candidate_item_width(candidate);
-        let would_exceed_width =
-            !current_row.is_empty() && current_width + item_spacing + w > available_width;
-        let would_exceed_count = !current_row.is_empty() && current_row.len() >= MAX_PER_ROW;
-        if would_exceed_width || would_exceed_count {
+        let row_full = current_row.len() >= MAX_PER_ROW;
+        let row_overflow = current_width + item_spacing + w > available_width;
+        if !current_row.is_empty() && (row_overflow || row_full) {
             rows.push(current_row);
             current_row = vec![i];
             current_width = w;

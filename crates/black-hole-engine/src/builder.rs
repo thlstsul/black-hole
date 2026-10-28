@@ -45,7 +45,7 @@ impl EngineBuilder {
 
     /// 可选地指定外部 RIME 词典路径
     pub fn dictionary_opt(mut self, path: Option<impl Into<String>>) -> Self {
-        self.dict_path = path.map(|p| p.into());
+        self.dict_path = path.map(Into::into);
         self
     }
 

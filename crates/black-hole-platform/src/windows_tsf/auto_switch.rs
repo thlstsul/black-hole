@@ -237,13 +237,12 @@ impl FocusAutoSwitchSession_Impl {
             // evaluate 已确认目标与当前不同，set_english 恒返回 Some；
             // 防御：若返回 None（状态未变）则跳过收尾，避免徽标/daemon
             // 上报与实际 mode_switch 不一致
-            match inner.mode_switch.set_english(target) {
-                Some(actual) => {
-                    // 收尾函数会重新获取 inner 锁，先释放再调用（key_event.rs 同款）
-                    drop(inner);
-                    apply_auto_mode_toggle(&self.inner_arc, actual);
-                }
-                None => debug!("focus auto-switch: set_english reported no change, skip finalize"),
+            if let Some(actual) = inner.mode_switch.set_english(target) {
+                // 收尾函数会重新获取 inner 锁，先释放再调用（key_event.rs 同款）
+                drop(inner);
+                apply_auto_mode_toggle(&self.inner_arc, actual);
+            } else {
+                debug!("focus auto-switch: set_english reported no change, skip finalize");
             }
         }
         Ok(())

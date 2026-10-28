@@ -444,15 +444,14 @@ fn handle_key_event_internal(
             // 上一分支已确认连接存在
             let conn = inner.ipc_conn.as_mut().expect("ipc_conn checked above");
             let context = sample.merged_context(snapshot.last_caret_pos);
-            let response = match send_key_event(conn, key_event, context) {
-                Ok(resp) => resp,
-                Err(_) => {
-                    // 丢弃半死连接，下次按键经 try_reconnect_ipc 限频重建
-                    inner.ipc_conn = None;
-                    drop(inner);
-                    flush_caret_update(service, &mut caret_update, sample.fresh_pos);
-                    return Err(E_UNEXPECTED.into());
-                }
+            let response = if let Ok(resp) = send_key_event(conn, key_event, context) {
+                resp
+            } else {
+                // 丢弃半死连接，下次按键经 try_reconnect_ipc 限频重建
+                inner.ipc_conn = None;
+                drop(inner);
+                flush_caret_update(service, &mut caret_update, sample.fresh_pos);
+                return Err(E_UNEXPECTED.into());
             };
 
             drop(inner);

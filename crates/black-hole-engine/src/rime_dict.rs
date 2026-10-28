@@ -555,7 +555,7 @@ impl RimeDict {
         while let Ok(Some(entry)) = accessor.entry_at(i) {
             // 四级以上长词条需按完整编码过滤（query_phrases 只索引前三级）
             let matches = if ids.len() > INDEX_CODE_MAX_LENGTH {
-                accessor.code_for(i).map(|c| c == ids).unwrap_or(false)
+                accessor.code_for(i).is_ok_and(|c| c == ids)
             } else {
                 true
             };
@@ -570,6 +570,51 @@ impl RimeDict {
         }
         out.sort_by_key(|c| Reverse(c.score));
         out
+    }
+
+    /// 连续编码：枚举全部音节切分路径，剩余部分按前缀扩展。
+    /// 不同切分可能产生相同音节序列（如 [ni,ang] 既可完整切分、
+    /// 也可由 [ni]+"ang" 扩展得到），查询前去重避免重复查表。
+    fn collect_contiguous_prefix_paths(
+        &self,
+        code: &str,
+        paths: &mut usize,
+        results: &mut Vec<(String, i64)>,
+        stats: &mut PrefixLookupStats,
+    ) {
+        let mut seen_ids: FxHashSet<Vec<SyllableId>> = FxHashSet::default();
+        let mut collect = |ids: Vec<SyllableId>,
+                           paths: &mut usize,
+                           results: &mut Vec<(String, i64)>,
+                           stats: &mut PrefixLookupStats| {
+            *paths += 1;
+            if seen_ids.insert(ids.clone()) {
+                self.collect_prefix(&ids, results, stats);
+            }
+        };
+        for (ids, consumed) in self.segment_paths(code) {
+            let remainder = &code[consumed..];
+            if remainder.is_empty() {
+                // 完整切分：前缀查询 + 末音节再按字符串前缀扩展
+                if let Some((&last_id, prefix)) = ids.split_last() {
+                    collect(ids.clone(), paths, results, stats);
+                    for id in self.expand_syllable_prefix(&self.syllabary[last_id as usize]) {
+                        if id == last_id {
+                            continue;
+                        }
+                        let mut p = prefix.to_vec();
+                        p.push(id);
+                        collect(p, paths, results, stats);
+                    }
+                }
+            } else {
+                for id in self.expand_syllable_prefix(remainder) {
+                    let mut p = ids.clone();
+                    p.push(id);
+                    collect(p, paths, results, stats);
+                }
+            }
+        }
     }
 }
 
@@ -624,41 +669,7 @@ impl Dictionary for RimeDict {
             }
         } else {
             // 连续编码：枚举全部音节切分路径，剩余部分按前缀扩展
-            // 不同切分可能产生相同音节序列（如 [ni,ang] 既可完整切分、
-            // 也可由 [ni]+"ang" 扩展得到），查询前去重避免重复查表
-            let mut seen_ids: FxHashSet<Vec<SyllableId>> = FxHashSet::default();
-            let mut collect = |ids: Vec<SyllableId>,
-                               paths: &mut usize,
-                               results: &mut Vec<(String, i64)>,
-                               stats: &mut PrefixLookupStats| {
-                *paths += 1;
-                if seen_ids.insert(ids.clone()) {
-                    self.collect_prefix(&ids, results, stats);
-                }
-            };
-            for (ids, consumed) in self.segment_paths(code) {
-                let remainder = &code[consumed..];
-                if remainder.is_empty() {
-                    // 完整切分：前缀查询 + 末音节再按字符串前缀扩展
-                    if let Some((&last_id, prefix)) = ids.split_last() {
-                        collect(ids.clone(), &mut paths, &mut results, &mut stats);
-                        for id in self.expand_syllable_prefix(&self.syllabary[last_id as usize]) {
-                            if id == last_id {
-                                continue;
-                            }
-                            let mut p = prefix.to_vec();
-                            p.push(id);
-                            collect(p, &mut paths, &mut results, &mut stats);
-                        }
-                    }
-                } else {
-                    for id in self.expand_syllable_prefix(remainder) {
-                        let mut p = ids.clone();
-                        p.push(id);
-                        collect(p, &mut paths, &mut results, &mut stats);
-                    }
-                }
-            }
+            self.collect_contiguous_prefix_paths(code, &mut paths, &mut results, &mut stats);
         }
 
         // 按文本去重（保留最高分），降序，截断
@@ -848,8 +859,7 @@ fn cache_is_valid(prism_path: &Path, table_path: &Path, src_path: &Path) -> bool
     let newer_than_cache = |path: &Path| -> bool {
         path.metadata()
             .and_then(|m| m.modified())
-            .map(|t| t > cache_mtime)
-            .unwrap_or(false)
+            .is_ok_and(|t| t > cache_mtime)
     };
 
     if newer_than_cache(src_path) {

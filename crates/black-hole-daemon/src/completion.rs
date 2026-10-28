@@ -61,7 +61,7 @@ impl HttpLlmClient {
             // 过短会在连接阶段就误报超时。
             .connect_timeout(Duration::from_secs(15))
             .build()
-            .map_err(|e| format!("HTTP 客户端构建失败: {}", e))?;
+            .map_err(|e| format!("HTTP 客户端构建失败: {e}"))?;
         Ok(Self { client })
     }
 }
@@ -112,7 +112,7 @@ impl LlmClient for HttpLlmClient {
             let value: Value = timeout(read_timeout, response.json())
                 .await
                 .map_err(|_| format!("LLM 响应读取超时（{}ms）", settings.timeout_ms))?
-                .map_err(|e| format!("LLM 响应解析失败: {}", e))?;
+                .map_err(|e| format!("LLM 响应解析失败: {e}"))?;
 
             // 提取补全文本：只取标准 content（兼容旧式 choices[0].text），
             // 绝不回退到 reasoning_content——那是推理思考过程，不是补全结果。
@@ -261,17 +261,7 @@ pub fn run_completion_worker(
         let generation_at_dequeue = latest_seq.load(Ordering::SeqCst);
         // 去抖：等待输入停顿窗口，期间持续收走更新的请求，只保留最后一条
         let deadline = Instant::now() + DEBOUNCE;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            match rx.recv_timeout(remaining) {
-                Ok(newer) => req = newer,
-                Err(mpsc::RecvTimeoutError::Timeout)
-                | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
+        req = collect_newest_during_debounce(&rx, req, deadline);
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -325,6 +315,28 @@ pub fn run_completion_worker(
     if let Some(handle) = inflight.take() {
         handle.abort();
     }
+}
+
+/// 去抖窗口：等待输入停顿，期间持续收走更新的请求，只保留最后一条
+/// （用户快速连打/翻候选时合并为一次 LLM 调用）。
+fn collect_newest_during_debounce(
+    rx: &mpsc::Receiver<CompletionRequest>,
+    mut req: CompletionRequest,
+    deadline: Instant,
+) -> CompletionRequest {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(newer) => req = newer,
+            Err(mpsc::RecvTimeoutError::Timeout) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break;
+            }
+        }
+    }
+    req
 }
 
 /// 清空引擎/UI 两侧补全状态（无补全或失败时复用）

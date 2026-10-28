@@ -871,6 +871,77 @@ impl BlackHoleTextService_Impl {
         }
     }
 
+    /// 记录焦点文档的 context（OnPushContext 竞争跳过时在此补上），
+    /// 并为新 context 重挂布局 sink：打字前的光标位置只能靠
+    /// TF_LC_CHANGE → GetTextExt 路径获取。
+    /// 返回 (聚焦 context, client_id) 供后续异步会话使用。
+    fn record_focus_context(
+        &self,
+        pdocmgrfocus: Ref<'_, ITfDocumentMgr>,
+    ) -> Option<(ITfContext, u32)> {
+        let doc = pdocmgrfocus.to_owned()?;
+        let new_ctx = unsafe { doc.GetTop() }.ok()?;
+        let client_id = {
+            let mut inner = lock_service(&self.inner);
+            inner.context = Some(new_ctx.clone());
+            // 焦点进入新文档：复位"应用不可读"粘性标记，新应用
+            // 重新探测（聚焦评估/首键评估各一次，读不出则再次置位）
+            inner.auto_switch_no_text = false;
+            inner.client_id
+        };
+        self.readvise_layout_sink(&new_ctx);
+        Some((new_ctx, client_id))
+    }
+
+    /// 聚焦 Show 之后发起的两个**异步**只读会话（均不取文档锁，无死锁风险）：
+    ///
+    /// 1) 聚焦时自动切换评估：开启"根据光标周围文本自动切换"时请求一次
+    ///    异步评估，把"首键才按语境纠正模式"提前到进入编辑器时，消除
+    ///    "进入时徽标显示英文、首键才切回中文"的窗口期。评估规则/门控与
+    ///    首键完全一致（会话内实现）；语境未知的应用（无文本存储/虚拟化
+    ///    编辑器）由会话内 context_known 门控跳过。
+    /// 2) 光标补报（有系统 caret 的应用无需此会话）：WebView2/Chromium 系
+    ///    应用无系统 caret，且焦点恢复（如 alt-tab 切回）不触发
+    ///    TF_LC_CHANGE（布局未变），徽标会屏外停放直到点击或输入。
+    ///
+    /// 先读取开关并立即释放 inner 锁：guard 若作为 if 条件的临时值，其
+    /// 生命周期会延长到整条 if 语句——持锁跨越 RequestEditSession（COM
+    /// 调用）会阻塞竞争 ServiceInner 的键盘钩子/语言栏/daemon IPC 路径
+    /// （同文件会话路径均遵守"COM 调用期间不持有 inner 锁"的纪律）。
+    /// 两个会话共用聚焦 context（所有权先取出，各自克隆），均在 Show 之后
+    /// 发起：评估命中时的收尾 Show、光标补报的 UpdatePosition 都不会先于
+    /// 聚焦 Show 到达 UI。
+    fn start_focus_async_sessions(
+        &self,
+        focused_ctx: Option<(ITfContext, u32)>,
+        need_caret_session: bool,
+    ) {
+        let Some((new_ctx, client_id)) = focused_ctx else {
+            return;
+        };
+        let auto_switch = lock_service(&self.inner).auto_switch;
+        if auto_switch {
+            let session = FocusAutoSwitchSession {
+                inner_arc: self.inner.clone(),
+                context: new_ctx.clone(),
+            };
+            let edit_session: ITfEditSession = session.into();
+            let _ = unsafe {
+                new_ctx.RequestEditSession(client_id, &edit_session, TF_ES_ASYNC | TF_ES_READ)
+            };
+        }
+        if need_caret_session {
+            let session = LayoutChangeEditSession {
+                inner_arc: self.inner.clone(),
+                context: new_ctx.clone(),
+            };
+            let edit_session: ITfEditSession = session.into();
+            let _ = unsafe {
+                new_ctx.RequestEditSession(client_id, &edit_session, TF_ES_ASYNC | TF_ES_READ)
+            };
+        }
+    }
+
     fn on_test_key_up_body(&self, wparam: WPARAM) -> Result<BOOL> {
         let vk = VIRTUAL_KEY(wparam.0 as u16);
         debug!(
@@ -904,18 +975,15 @@ impl BlackHoleTextService_Impl {
             // 该基线在任一有效建议下立即解锁、无保护作用（首键即被
             // 自动切换撤销，徽标反复取反）；改为延迟锁定（同钩子
             // 路径语义），下个实时采样点以新鲜建议锁定基线。
-            match self.sample_current_suggestion() {
-                Some(suggestion) => {
-                    lock_service(&self.inner).auto_mode.lock_manual(suggestion);
-                }
-                None => {
-                    info!("manual toggle: no valid context sample, deferring manual lock");
-                    // 仅在自动切换开启时置位：关闭时没有评估点消费它，
-                    // 残留会在下次开启后被误当成新切换的基线
-                    let mut inner = lock_service(&self.inner);
-                    if inner.auto_switch {
-                        inner.pending_manual_lock = true;
-                    }
+            if let Some(suggestion) = self.sample_current_suggestion() {
+                lock_service(&self.inner).auto_mode.lock_manual(suggestion);
+            } else {
+                info!("manual toggle: no valid context sample, deferring manual lock");
+                // 仅在自动切换开启时置位：关闭时没有评估点消费它，
+                // 残留会在下次开启后被误当成新切换的基线
+                let mut inner = lock_service(&self.inner);
+                if inner.auto_switch {
+                    inner.pending_manual_lock = true;
                 }
             }
             self.on_input_mode_toggled(english);
@@ -987,14 +1055,13 @@ impl BlackHoleTextService_Impl {
             })
         };
 
-        let key_event = match cached_event {
-            Some(evt) => evt,
-            None => {
-                let vk = VIRTUAL_KEY(wparam.0 as u16);
-                match virtual_key_to_key_event(vk, wparam, lparam, KeyState::Press) {
-                    Some(evt) => evt,
-                    None => return Ok(BOOL(0)),
-                }
+        let key_event = if let Some(evt) = cached_event {
+            evt
+        } else {
+            let vk = VIRTUAL_KEY(wparam.0 as u16);
+            match virtual_key_to_key_event(vk, wparam, lparam, KeyState::Press) {
+                Some(evt) => evt,
+                None => return Ok(BOOL(0)),
             }
         };
 
@@ -1105,48 +1172,47 @@ impl BlackHoleTextService_Impl {
                 let inner = lock_service(&self.inner);
                 inner.context.clone()
             };
-            let current_ctx = match ctx_recorded {
-                Some(c) => Some(c),
-                None => {
-                    // context 尚未记录（OnPushContext 竞争跳过/应用未压栈）：
-                    // 布局通知的 context 通常即当前焦点文档，采纳前校验其
-                    // 确属聚焦文档——布局事件也会为后台文档触发，盲目采纳
-                    // 会让 GetTextExt 跑在非聚焦文档上、把过期光标送给 UI
-                    let Some(pic_ctx) = pic.to_owned() else {
-                        return Ok(());
-                    };
-                    let thread_mgr = {
-                        let inner = lock_service(&self.inner);
-                        inner.thread_mgr.clone()
-                    };
-                    let focused_top = unsafe {
-                        thread_mgr
-                            .as_ref()
-                            .and_then(|tm| tm.GetFocus().ok())
-                            .and_then(|doc| doc.GetTop().ok())
-                    };
-                    match focused_top {
-                        Some(top) if top.as_raw() == pic_ctx.as_raw() => {
-                            // 重新短暂加锁存储：期间可能已被 OnSetFocus 等
-                            // 路径覆写，仅在仍未记录时写入，不覆盖更新的
-                            // 焦点状态
-                            let mut inner = lock_service(&self.inner);
-                            if inner.context.is_none() {
-                                inner.context = Some(pic_ctx);
-                            }
-                            None
+            let current_ctx = if let Some(c) = ctx_recorded {
+                Some(c)
+            } else {
+                // context 尚未记录（OnPushContext 竞争跳过/应用未压栈）：
+                // 布局通知的 context 通常即当前焦点文档，采纳前校验其
+                // 确属聚焦文档——布局事件也会为后台文档触发，盲目采纳
+                // 会让 GetTextExt 跑在非聚焦文档上、把过期光标送给 UI
+                let Some(pic_ctx) = pic.to_owned() else {
+                    return Ok(());
+                };
+                let thread_mgr = {
+                    let inner = lock_service(&self.inner);
+                    inner.thread_mgr.clone()
+                };
+                let focused_top = unsafe {
+                    thread_mgr
+                        .as_ref()
+                        .and_then(|tm| tm.GetFocus().ok())
+                        .and_then(|doc| doc.GetTop().ok())
+                };
+                match focused_top {
+                    Some(top) if top.as_raw() == pic_ctx.as_raw() => {
+                        // 重新短暂加锁存储：期间可能已被 OnSetFocus 等
+                        // 路径覆写，仅在仍未记录时写入，不覆盖更新的
+                        // 焦点状态
+                        let mut inner = lock_service(&self.inner);
+                        if inner.context.is_none() {
+                            inner.context = Some(pic_ctx);
                         }
-                        // thread_mgr 缺失（Activate 前）时保守放行，
-                        // 保持既有行为，否则徽标永远拿不到光标
-                        None => {
-                            let mut inner = lock_service(&self.inner);
-                            if inner.context.is_none() {
-                                inner.context = Some(pic_ctx);
-                            }
-                            None
-                        }
-                        _ => return Ok(()),
+                        None
                     }
+                    // thread_mgr 缺失（Activate 前）时保守放行，
+                    // 保持既有行为，否则徽标永远拿不到光标
+                    None => {
+                        let mut inner = lock_service(&self.inner);
+                        if inner.context.is_none() {
+                            inner.context = Some(pic_ctx);
+                        }
+                        None
+                    }
+                    _ => return Ok(()),
                 }
             };
             if let Some(pic_ctx) = pic.to_owned()
@@ -1227,21 +1293,7 @@ impl ITfThreadMgrEventSink_Impl for BlackHoleTextService_Impl {
                 // 记录焦点文档的 context（OnPushContext 竞争跳过时在此补上），
                 // 并为新 context 重挂布局 sink：打字前的光标位置只能靠
                 // TF_LC_CHANGE → GetTextExt 路径获取
-                let mut focused_ctx = None;
-                if let Some(doc) = pdocmgrfocus.to_owned()
-                    && let Ok(new_ctx) = unsafe { doc.GetTop() }
-                {
-                    let client_id = {
-                        let mut inner = lock_service(&self.inner);
-                        inner.context = Some(new_ctx.clone());
-                        // 焦点进入新文档：复位"应用不可读"粘性标记，新应用
-                        // 重新探测（聚焦评估/首键评估各一次，读不出则再次置位）
-                        inner.auto_switch_no_text = false;
-                        inner.client_id
-                    };
-                    self.readvise_layout_sink(&new_ctx);
-                    focused_ctx = Some((new_ctx, client_id));
-                }
+                let focused_ctx = self.record_focus_context(pdocmgrfocus);
                 // 聚焦即上报本实例当前模式：中英模式的权威是"聚焦实例的本地
                 // mode_switch"——只有聚焦实例消费按键，一切模式变化也只发生
                 // 在聚焦实例（按键/切换都要求焦点），因此无需从 daemon 拉取
@@ -1280,49 +1332,7 @@ impl ITfThreadMgrEventSink_Impl for BlackHoleTextService_Impl {
                 // 两个异步只读会话共用聚焦 context（所有权先取出，各自克隆），
                 // 均在 Show 之后发起：评估命中时的收尾 Show、光标补报的
                 // UpdatePosition 都不会先于聚焦 Show 到达 UI
-                if let Some((new_ctx, client_id)) = focused_ctx {
-                    // 聚焦时自动切换评估：开启"根据光标周围文本自动切换"时
-                    // 请求一次异步评估，把"首键才按语境纠正模式"提前到进入
-                    // 编辑器时，消除"进入时徽标显示英文、首键才切回中文"的
-                    // 窗口期。评估规则/门控与首键完全一致（会话内实现）；
-                    // 语境未知的应用（无文本存储/虚拟化编辑器）由会话内
-                    // context_known 门控跳过
-                    // 先读取开关并立即释放 inner 锁：guard 若作为 if 条件的
-                    // 临时值，其生命周期会延长到整条 if 语句——持锁跨越下面
-                    // 的 RequestEditSession（COM 调用），阻塞竞争 ServiceInner
-                    // 的键盘钩子/语言栏/daemon IPC 路径（同文件会话路径均
-                    // 遵守"COM 调用期间不持有 inner 锁"的纪律）。
-                    let auto_switch = lock_service(&self.inner).auto_switch;
-                    if auto_switch {
-                        let session = FocusAutoSwitchSession {
-                            inner_arc: self.inner.clone(),
-                            context: new_ctx.clone(),
-                        };
-                        let edit_session: ITfEditSession = session.into();
-                        let _ = unsafe {
-                            new_ctx.RequestEditSession(
-                                client_id,
-                                &edit_session,
-                                TF_ES_ASYNC | TF_ES_READ,
-                            )
-                        };
-                    }
-                    // 光标补报（有系统 caret 的应用无需此会话）
-                    if need_caret_session {
-                        let session = LayoutChangeEditSession {
-                            inner_arc: self.inner.clone(),
-                            context: new_ctx.clone(),
-                        };
-                        let edit_session: ITfEditSession = session.into();
-                        let _ = unsafe {
-                            new_ctx.RequestEditSession(
-                                client_id,
-                                &edit_session,
-                                TF_ES_ASYNC | TF_ES_READ,
-                            )
-                        };
-                    }
-                }
+                self.start_focus_async_sessions(focused_ctx, need_caret_session);
             } else {
                 // 无焦点文档：隐藏并作废光标位置（焦点已失效）
                 self.send_ui_command(UiCommand::HideModeIndicator {

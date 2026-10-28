@@ -208,7 +208,7 @@ impl<'a> GraphDecoder<'a> {
         debug!(
             "decode start: n={}, word_edges={}",
             n,
-            word_edges.iter().map(|v| v.len()).sum::<usize>()
+            word_edges.iter().map(Vec::len).sum::<usize>()
         );
 
         let dp = self.run_viterbi_decode(&word_edges, n);
@@ -477,8 +477,9 @@ impl<'a> GraphDecoder<'a> {
     fn user_bonus(&self, text: &str) -> f64 {
         self.user_freqs
             .and_then(|m| m.get(text))
-            .map(|&freq| (freq as f64 + 1.0).ln() * self.config.user_freq_factor)
-            .unwrap_or(0.0)
+            .map_or(0.0, |&freq| {
+                (freq as f64 + 1.0).ln() * self.config.user_freq_factor
+            })
     }
 
     /// 对给定字节范围 [start, end) 内的每个音节查询单字候选，

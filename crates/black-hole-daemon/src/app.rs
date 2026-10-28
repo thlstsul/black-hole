@@ -150,38 +150,25 @@ impl App {
         });
 
         // 引擎线程（带 panic 恢复）
-        let engine_clone = Arc::clone(&engine);
-        let ui_tx_clone = ui_tx.clone();
-        let engine_generation = Arc::clone(&completion_generation);
-        let engine_handle = thread::spawn(move || {
-            Self::run_engine_thread(
-                engine_clone,
-                engine_rx,
-                platform_tx,
-                ui_tx_clone,
-                completion_tx,
-                engine_generation,
-            );
-        });
+        let engine_handle = Self::spawn_engine_thread(
+            Arc::clone(&engine),
+            engine_rx,
+            platform_tx,
+            ui_tx.clone(),
+            completion_tx,
+            Arc::clone(&completion_generation),
+        );
 
         // LLM 补全 worker 线程：独立异步调用，绝不阻塞引擎按键管线
         let completion_stop = Arc::new(AtomicBool::new(false));
-        let completion_engine_tx = engine_tx.clone();
-        let completion_ui_render_tx = ui_render_tx.clone();
-        let completion_config_worker = Arc::clone(&completion_config);
-        let completion_generation_worker = Arc::clone(&completion_generation);
-        let completion_stop_worker = Arc::clone(&completion_stop);
-        let completion_handle = thread::spawn(move || {
-            completion::run_completion_worker(
-                completion_rx,
-                completion_engine_tx,
-                completion_ui_render_tx,
-                completion_config_worker,
-                Arc::new(completion::HttpLlmClient::new().expect("HTTP 客户端构建失败")),
-                completion_generation_worker,
-                completion_stop_worker,
-            );
-        });
+        let completion_handle = Self::spawn_completion_worker(
+            completion_rx,
+            engine_tx.clone(),
+            ui_render_tx.clone(),
+            Arc::clone(&completion_config),
+            Arc::clone(&completion_generation),
+            Arc::clone(&completion_stop),
+        );
 
         // 为 UI 命令分发和平台线程预先 clone 通道 / 共享状态
         let engine_tx_for_ui_dispatch = engine_tx.clone();
@@ -209,8 +196,102 @@ impl App {
         let watch_completion_config = Arc::clone(&completion_config);
         // 停止信号：graceful_shutdown 置位后，watch 线程在 recv_timeout 超时醒来退出
         let watch_stop = Arc::new(AtomicBool::new(false));
-        let watch_stop_flag = Arc::clone(&watch_stop);
-        let watch_handle = thread::spawn(move || {
+        let watch_handle = Self::spawn_settings_watcher(
+            watch_config_path,
+            watch_engine_tx,
+            watch_ui_render_tx,
+            watch_current,
+            watch_last_applied,
+            watch_completion_config,
+            Arc::clone(&watch_stop),
+        );
+
+        // 主循环：阻塞在 ui_rx.recv() 上分发 UI 命令，等待退出事件
+        // （Ctrl+C 或语言栏 Exit），退出信号统一经 UiCommand::Exit 事件传播。
+        while let Ok(cmd) = ui_rx.recv() {
+            if cmd == UiCommand::Exit {
+                info!("UI dispatch: exit requested");
+                break;
+            }
+            Self::dispatch_ui_command(
+                cmd,
+                &engine_tx_for_ui_dispatch,
+                &ui_render_tx,
+                &current_for_dispatch,
+                &last_applied_for_dispatch,
+            );
+        }
+
+        Self::graceful_shutdown(ShutdownParts {
+            engine_tx: engine_tx_for_ui_dispatch,
+            ui_tx: ui_render_tx_for_shutdown,
+            ui_handle,
+            engine_handle,
+            watch_handle,
+            watch_stop,
+            completion_handle,
+            completion_stop,
+        });
+
+        info!("Black-Hole IME daemon exited.");
+        Ok(())
+    }
+
+    /// 引擎线程（带 panic 恢复）
+    fn spawn_engine_thread(
+        engine: Arc<Mutex<Engine>>,
+        engine_rx: mpsc::Receiver<EngineCommand>,
+        platform_tx: mpsc::Sender<SchemeResult>,
+        ui_tx: mpsc::Sender<UiCommand>,
+        completion_tx: mpsc::Sender<CompletionRequest>,
+        completion_generation: Arc<AtomicU64>,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            Self::run_engine_thread(
+                engine,
+                engine_rx,
+                platform_tx,
+                ui_tx,
+                completion_tx,
+                completion_generation,
+            );
+        })
+    }
+
+    /// LLM 补全 worker 线程：独立异步调用，绝不阻塞引擎按键管线
+    fn spawn_completion_worker(
+        completion_rx: mpsc::Receiver<CompletionRequest>,
+        engine_tx: mpsc::Sender<EngineCommand>,
+        ui_render_tx: mpsc::Sender<UiCommand>,
+        completion_config: Arc<Mutex<LlmCompletionSettings>>,
+        completion_generation: Arc<AtomicU64>,
+        completion_stop: Arc<AtomicBool>,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            completion::run_completion_worker(
+                completion_rx,
+                engine_tx,
+                ui_render_tx,
+                completion_config,
+                Arc::new(completion::HttpLlmClient::new().expect("HTTP 客户端构建失败")),
+                completion_generation,
+                completion_stop,
+            );
+        })
+    }
+
+    /// 设置热更新线程：阻塞在 watch_rx 上，独立于主循环处理 settings.json 变更，
+    /// 设置面板保存后实时热应用。主循环只需专注分发 UI 命令。
+    fn spawn_settings_watcher(
+        watch_config_path: PathBuf,
+        watch_engine_tx: mpsc::Sender<EngineCommand>,
+        watch_ui_render_tx: mpsc::Sender<UiCommand>,
+        watch_current: Arc<Mutex<RuntimeSettings>>,
+        watch_last_applied: Arc<Mutex<Settings>>,
+        watch_completion_config: Arc<Mutex<LlmCompletionSettings>>,
+        watch_stop_flag: Arc<AtomicBool>,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
             let settings_mgr = SettingsManager::new();
             let (watch_tx, watch_rx) = mpsc::channel::<NotifyResult<Event>>();
             let mut watcher = match recommended_watcher(watch_tx) {
@@ -263,37 +344,7 @@ impl App {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-        });
-
-        // 主循环：阻塞在 ui_rx.recv() 上分发 UI 命令，等待退出事件
-        // （Ctrl+C 或语言栏 Exit），退出信号统一经 UiCommand::Exit 事件传播。
-        while let Ok(cmd) = ui_rx.recv() {
-            if cmd == UiCommand::Exit {
-                info!("UI dispatch: exit requested");
-                break;
-            }
-            Self::dispatch_ui_command(
-                cmd,
-                &engine_tx_for_ui_dispatch,
-                &ui_render_tx,
-                &current_for_dispatch,
-                &last_applied_for_dispatch,
-            );
-        }
-
-        Self::graceful_shutdown(ShutdownParts {
-            engine_tx: engine_tx_for_ui_dispatch,
-            ui_tx: ui_render_tx_for_shutdown,
-            ui_handle,
-            engine_handle,
-            watch_handle,
-            watch_stop,
-            completion_handle,
-            completion_stop,
-        });
-
-        info!("Black-Hole IME daemon exited.");
-        Ok(())
+        })
     }
 
     // ------------------------------------------------------------------
@@ -411,16 +462,15 @@ impl App {
 
     #[cfg(target_os = "windows")]
     fn ensure_ime_registered() {
-        if !is_registered() {
-            let dll_path = match env::current_exe()
+        if is_registered() {
+            info!("IME already registered");
+        } else {
+            let Some(dll_path) = env::current_exe()
                 .ok()
                 .and_then(|p| p.parent().map(|d| d.join("black_hole_platform.dll")))
-            {
-                Some(p) => p,
-                None => {
-                    warn!("Could not determine DLL path for auto-registration");
-                    return;
-                }
+            else {
+                warn!("Could not determine DLL path for auto-registration");
+                return;
             };
 
             if !dll_path.exists() {
@@ -434,8 +484,6 @@ impl App {
                 return;
             }
             info!("Auto-registration succeeded");
-        } else {
-            info!("IME already registered");
         }
 
         // 已注册但未启用（未添加到输入法列表）时自动启用，等效于设置中"添加键盘"。

@@ -1,16 +1,55 @@
 use crate::graph_decoder::{MAX_WORD_SYLLABLES, for_each_syllable_prefix};
 use crate::punctuation::{QuotePair, convert_punctuation};
 use crate::syllable_graph::SyllableGraph;
-use crate::{Dictionary, UserDictionary};
+use crate::{Codec, CodecState, Dictionary, UserDictionary};
 use black_hole_shared::candidate_layout::{
     EXPANDED_AVAILABLE_WIDTH, GridDirection, digit_to_candidate_index_excluding,
     navigate_grid_excluding,
 };
-use black_hole_shared::{Candidate, InputContext, KeyEvent, SchemeId, SchemeResult};
+use black_hole_shared::{
+    Candidate, CompletionHint, InputContext, KeyEvent, KeyState, SchemeId, SchemeResult,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(test)]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use tracing::debug;
+
+/// 两方案共享的按键会话状态：临时英文缓冲、中文引号配对、LLM 补全、
+/// 导航状态（选中索引 / 候选窗展开）。与具体编解码方案无关，
+/// 随方案构造创建、整轮 reset 时复位。
+pub(super) struct ComposeState {
+    pub(super) english_buffer: Option<String>,
+    /// 中文引号配对状态（' 与 " 交替输出左右引号）
+    pub(super) quote_pair: QuotePair,
+    /// LLM 整句补全结果（异步到达，Tab 提交时校验后拼入上屏文本）
+    pub(super) completion: Option<CompletionHint>,
+    /// 当前选中的候选索引
+    pub(super) selected_index: usize,
+    /// 候选窗是否展开为完整列表
+    pub(super) expanded: bool,
+}
+
+impl ComposeState {
+    pub(super) fn new() -> Self {
+        Self {
+            english_buffer: None,
+            quote_pair: QuotePair::new(),
+            completion: None,
+            selected_index: 0,
+            expanded: false,
+        }
+    }
+
+    /// 整轮复位（对应各方案的 InputScheme::reset）
+    pub(super) fn reset(&mut self) {
+        self.english_buffer = None;
+        self.quote_pair.reset();
+        self.completion = None;
+        self.expanded = false;
+        self.selected_index = 0;
+    }
+}
 
 /// 临时英文模式下的按键处理（两套方案逻辑完全一致）。
 /// 返回 `Some(result)` 表示已处理，`None` 表示未进入临时英文模式。
@@ -143,7 +182,7 @@ pub(super) fn collect_sub_codes(graph: &SyllableGraph) -> Vec<String> {
 
 /// 方向键导航（Left/Right/Up/Down）的共享逻辑。
 /// 返回 `Some(result)` 表示已处理，`None` 表示按键不匹配。
-pub(super) fn handle_arrow_key(
+pub(super) fn handle_arrow_key_nav(
     key: &str,
     code: String,
     candidates: Vec<Candidate>,
@@ -245,7 +284,7 @@ pub(super) fn pick_candidate_text(
 }
 
 /// 数字键（0-9）选候选的共享逻辑。
-pub(super) fn handle_digit_key(
+pub(super) fn handle_digit_key_action(
     code: &str,
     key: &KeyEvent,
     candidates: &[Candidate],
@@ -371,6 +410,308 @@ pub(super) fn record_sentence_commit(
         }
         ud.record_commit(scheme_id, code, text);
         user_freq_cache.remove(text);
+    }
+}
+
+/// 按键分发所需的方案核心能力：统一拼音 / 双拼的 handle_key 骨架。
+/// 方案只需实现少量抽象方法（会话状态束、编解码器、展示编码等），
+/// 纯状态访问器由默认实现经 [`Self::compose`] / [`Self::codec_mut`] 完成，
+/// 避免两方案重复转发样板。
+pub(super) trait SchemeKeyCore {
+    /// 按键会话共享状态（两方案同构：英文缓冲 / 引号配对 / 补全 / 导航）
+    fn compose(&self) -> &ComposeState;
+    fn compose_mut(&mut self) -> &mut ComposeState;
+    /// 编解码器（键入编码、推入 / 回退按键均经此访问）
+    fn codec_mut(&mut self) -> &mut dyn Codec;
+    /// 组合态展示 / 回退上屏编码——两方案唯一的语义差异点：
+    /// 拼音 = 转换后全拼（codec.full_code()），双拼 = 原始按键串（codec.code()）
+    fn composing_code(&self) -> String;
+    /// 编码发生变化后的簿记（拼音 / 双拼均为输入版本号递增）
+    fn on_codec_changed(&mut self);
+    /// 重置输入编码与 UI 状态（不触碰会话状态等跨合成内容）
+    fn reset_input(&mut self);
+    /// 清空候选查询缓存（last_query）
+    fn clear_query_cache(&mut self);
+    fn candidates_now(&mut self) -> Vec<Candidate>;
+    fn choose_candidate(&mut self, index: usize) -> Option<SchemeResult>;
+    fn commit_current(&mut self) -> String;
+    fn learn_text(&mut self, text: &str);
+
+    // ---- 默认实现：纯状态访问，经 compose()/codec_mut() 完成 ----
+
+    fn temp_english_buffer(&mut self) -> &mut Option<String> {
+        &mut self.compose_mut().english_buffer
+    }
+
+    fn quote_pair(&mut self) -> &mut QuotePair {
+        &mut self.compose_mut().quote_pair
+    }
+
+    fn completion_hint(&self) -> &Option<CompletionHint> {
+        &self.compose().completion
+    }
+
+    fn set_completion_hint(&mut self, hint: Option<CompletionHint>) {
+        self.compose_mut().completion = hint;
+    }
+
+    fn selected_index(&self) -> usize {
+        self.compose().selected_index
+    }
+
+    fn set_selected_index(&mut self, index: usize) {
+        self.compose_mut().selected_index = index;
+    }
+
+    fn is_expanded(&self) -> bool {
+        self.compose().expanded
+    }
+
+    fn set_expanded(&mut self, expanded: bool) {
+        self.compose_mut().expanded = expanded;
+    }
+
+    /// 当前键入编码（临时英文起始判断、数字选词匹配）
+    fn typed_code(&mut self) -> String {
+        self.codec_mut().code().to_string()
+    }
+
+    /// 是否存在活动编码（Esc 取消判断；两方案均为 full_code 非空）
+    fn has_active_code(&mut self) -> bool {
+        !self.codec_mut().full_code().is_empty()
+    }
+
+    fn codec_push(&mut self, ch: char) -> CodecState {
+        self.codec_mut().push(ch)
+    }
+
+    fn codec_pop(&mut self) -> bool {
+        self.codec_mut().pop()
+    }
+}
+
+/// 统一按键分发（拼音 / 双拼共用）：临时英文模式优先，其余按键
+/// 按类别分派到各处理函数；方案差异全部经 [`SchemeKeyCore`] 钩子注入。
+pub(super) fn dispatch_key(
+    core: &mut dyn SchemeKeyCore,
+    key: &KeyEvent,
+    ctx: &InputContext,
+) -> SchemeResult {
+    debug!("handle_key start: key='{}'", key.key);
+    if key.state != KeyState::Press {
+        return SchemeResult::Ignored;
+    }
+
+    // 临时英文模式优先处理
+    if let Some(result) = handle_temporary_english_key(core.temp_english_buffer(), key) {
+        return result;
+    }
+
+    let result = match key.key.as_str() {
+        "Backspace" => handle_backspace_key(core),
+        "Escape" => handle_escape_key(core),
+        "Space" => handle_space_key(core),
+        "Enter" => handle_enter_key(core),
+        "Tab" => handle_tab_key(core),
+        "ArrowLeft" | "ArrowRight" | "ArrowDown" | "ArrowUp" => handle_arrow_key(core, key),
+        "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => handle_digit_key(core, key),
+        _ => handle_char_key(core, key, ctx),
+    };
+
+    debug!("handle_key end: key='{}'", key.key);
+    result
+}
+
+/// 组合态返回：携带当前选中索引与展开状态
+fn composing_result(
+    core: &dyn SchemeKeyCore,
+    code: String,
+    candidates: Vec<Candidate>,
+) -> SchemeResult {
+    SchemeResult::Composing {
+        code,
+        candidates,
+        selected_index: core.selected_index(),
+        expanded: core.is_expanded(),
+    }
+}
+
+fn handle_backspace_key(core: &mut dyn SchemeKeyCore) -> SchemeResult {
+    if !core.codec_pop() {
+        core.reset_input();
+        return SchemeResult::Committed {
+            text: String::new(),
+            temporary_english: false,
+        };
+    }
+    core.on_codec_changed();
+    let code = core.composing_code();
+    let candidates = core.candidates_now();
+    core.set_selected_index(0);
+    composing_result(core, code, candidates)
+}
+
+fn handle_escape_key(core: &mut dyn SchemeKeyCore) -> SchemeResult {
+    // 无活动编码时透传给应用（Linux 非合成态会把 Esc 直接送引擎，
+    // 吞掉会丢失应用自身的 Esc）；有活动编码时取消输入（通知平台层
+    // 结束合成并隐藏候选窗）。Windows 侧 TSF 仅在合成中拦截 Esc，
+    // 故此分支在 Windows 必为有编码态。
+    if !core.has_active_code() {
+        return SchemeResult::Ignored;
+    }
+    core.reset_input();
+    core.clear_query_cache();
+    SchemeResult::Cancelled
+}
+
+fn handle_space_key(core: &mut dyn SchemeKeyCore) -> SchemeResult {
+    let candidates = core.candidates_now();
+    let (text, temporary_english) =
+        if let Some(text) = pick_candidate_text(&candidates, core.selected_index()) {
+            core.learn_text(&text);
+            (text, false)
+        } else {
+            // 无候选时原样上屏编码：这是键盘输入的英文串（方案编码仅
+            // 由 ASCII 字母构成），上屏后语境必为英文。与 Enter 一样
+            // 视为临时英文结束上屏，让平台层以英文为基线锁定自动切换，
+            // 避免紧随其后的中→英自动切换把用户拉入全英文模式。
+            // 空编码上屏（仅尾部空格）不锁定。
+            let code = core.composing_code();
+            (format!("{} ", code), !code.is_empty())
+        };
+    core.reset_input();
+    core.clear_query_cache();
+    SchemeResult::Committed {
+        text,
+        temporary_english,
+    }
+}
+
+fn handle_enter_key(core: &mut dyn SchemeKeyCore) -> SchemeResult {
+    // Enter 原样上屏编码：同无候选 Space，视为临时英文结束上屏，
+    // 让平台层以英文为基线锁定自动切换。空编码不锁定。
+    let code = core.composing_code();
+    let temporary_english = !code.is_empty();
+    core.reset_input();
+    SchemeResult::Committed {
+        text: code,
+        temporary_english,
+    }
+}
+
+fn handle_tab_key(core: &mut dyn SchemeKeyCore) -> SchemeResult {
+    // 整句上屏：校验 LLM 补全仍匹配当前编码与选中项，匹配则拼入
+    let candidates = core.candidates_now();
+    let Some(base) = pick_candidate_text(&candidates, core.selected_index()) else {
+        return SchemeResult::Ignored;
+    };
+    // 只学习选中候选部分（LLM 预测的补全不参与逐词学习与 Bigram 观测，
+    // 避免模型输出污染用户词典与个性化模型；须在 base 被 move 进 text 前学习）
+    core.learn_text(&base);
+    let text = if let Some(hint) = core.completion_hint()
+        && hint.matches(&core.composing_code(), core.selected_index())
+    {
+        format!("{}{}", base, hint.text)
+    } else {
+        base
+    };
+    core.reset_input();
+    core.clear_query_cache();
+    core.set_completion_hint(None);
+    SchemeResult::Committed {
+        text,
+        temporary_english: false,
+    }
+}
+
+fn handle_arrow_key(core: &mut dyn SchemeKeyCore, key: &KeyEvent) -> SchemeResult {
+    let candidates = core.candidates_now();
+    let mut selected_index = core.selected_index();
+    let mut expanded = core.is_expanded();
+    if let Some(result) = handle_arrow_key_nav(
+        &key.key,
+        core.composing_code(),
+        candidates,
+        &mut selected_index,
+        &mut expanded,
+    ) {
+        core.set_selected_index(selected_index);
+        core.set_expanded(expanded);
+        return result;
+    }
+    SchemeResult::Ignored
+}
+
+fn handle_digit_key(core: &mut dyn SchemeKeyCore, key: &KeyEvent) -> SchemeResult {
+    let code = core.typed_code();
+    let candidates = core.candidates_now();
+    match handle_digit_key_action(
+        &code,
+        key,
+        &candidates,
+        core.selected_index(),
+        core.is_expanded(),
+    ) {
+        DigitKeyAction::Direct(result) => result,
+        DigitKeyAction::Select(index) => {
+            core.set_expanded(false);
+            core.choose_candidate(index)
+                .unwrap_or(SchemeResult::Ignored)
+        }
+        DigitKeyAction::Ignore => SchemeResult::Ignored,
+    }
+}
+
+fn handle_char_key(
+    core: &mut dyn SchemeKeyCore,
+    key: &KeyEvent,
+    ctx: &InputContext,
+) -> SchemeResult {
+    if key.key.len() != 1 {
+        return SchemeResult::Ignored;
+    }
+    let ch = key.key.chars().next().unwrap();
+    // 开始输入时，如果按住 Shift 或 CapsLock，进入临时英文模式
+    if core.typed_code().is_empty()
+        && ch.is_ascii_alphabetic()
+        && (key.modifiers.shift || key.modifiers.capslock)
+    {
+        *core.temp_english_buffer() = Some(ch.to_string());
+        return SchemeResult::Composing {
+            code: ch.to_string(),
+            candidates: vec![],
+            selected_index: 0,
+            expanded: false,
+        };
+    }
+    match core.codec_push(ch) {
+        CodecState::Accepted | CodecState::Complete => {
+            core.on_codec_changed();
+            let code = core.composing_code();
+            let candidates = core.candidates_now();
+            core.set_selected_index(0);
+            core.set_expanded(false);
+            composing_result(core, code, candidates)
+        }
+        CodecState::Rejected => {
+            let Some(cn) = convert_to_cn_punct(ch, core.quote_pair(), ctx) else {
+                return SchemeResult::Ignored;
+            };
+            let committed = if core.composing_code().is_empty() {
+                String::new()
+            } else {
+                core.commit_current()
+            };
+            let text = if committed.is_empty() {
+                cn.to_string()
+            } else {
+                format!("{}{}", committed, cn)
+            };
+            SchemeResult::Committed {
+                text,
+                temporary_english: false,
+            }
+        }
     }
 }
 

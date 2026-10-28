@@ -1,26 +1,18 @@
-#[cfg(test)]
-use crate::RawEntry;
-#[cfg(not(test))]
-use crate::default_user_dict_dir;
-use crate::punctuation::QuotePair;
 use crate::scheme_helpers;
-use crate::user_dict::SAVE_INTERVAL;
+use crate::scheme_helpers::ComposeState;
+use crate::user_learning::UserLearning;
 use crate::{
-    CandidateRanker, Codec, CodecState, DecodeResult, Dictionary, GraphDecoder, InputScheme,
-    LanguageModel, RimeDict, ShuangpinCodec, SimpleRanker, SyllableGraph, UserDictionary,
-    global_user_dict, sort_candidates,
+    CandidateRanker, Codec, DecodeResult, Dictionary, GraphDecoder, InputScheme, LanguageModel,
+    RimeDict, ShuangpinCodec, SimpleRanker, SyllableGraph, UserDictionary, default_user_dict_dir,
+    sort_candidates,
 };
 use black_hole_shared::{
-    Candidate, CompletionHint, InputContext, KeyEvent, KeyState, SchemeId, SchemeResult,
+    Candidate, CompletionHint, InputContext, KeyEvent, SchemeId, SchemeResult,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
-#[cfg(test)]
-use std::env;
-#[cfg(test)]
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::debug;
 
 /// 小鹤双拼输入方案
@@ -30,32 +22,16 @@ pub struct ShuangpinScheme {
     ranker: Box<dyn CandidateRanker>,
     /// 语言模型（从词典构建；音节图为全拼，与拼音方案共用同一 LM 评分逻辑）
     lm: LanguageModel,
-    user_dict: Option<Arc<Mutex<UserDictionary>>>,
-    /// 缓存用户词频（避免每次查询 SQLite）
-    user_freq_cache: FxHashMap<String, i64>,
+    /// 用户词典/词频缓存/解码产物/Bigram 观测与落盘（与拼音方案共享实现）
+    learning: UserLearning,
     /// 缓存最近一次查询结果（导航期间复用，保证候选顺序稳定）
     last_query: Option<(String, Vec<Candidate>)>,
-    /// 与 last_query 同步缓存的解码产物（text -> words/word_codes/is_partial），
-    /// 上屏时按选中文本反查候选来源（整句 vs 词级），供逐词学习使用
-    last_decoded: FxHashMap<String, DecodeResult>,
     /// 输入状态版本号：编码变化/重置时递增，用于识别 last_decoded 是否陈旧
     input_version: u64,
     /// last_decoded 写入时的版本号（与 input_version 一致才可信任）
     cached_version: u64,
-    /// 上一轮上屏的末词（跨句 Bigram 上下文）：Escape/Reset 不清空，方案切换时清空
-    prev_commit: Option<String>,
-    /// Bigram 落盘防抖计时
-    last_bigram_save: Option<Instant>,
-    /// 个人 Bigram 持久化路径（None 表示不落盘）
-    bigram_path: Option<PathBuf>,
-    expanded: bool,
-    selected_index: usize,
-    /// LLM 整句补全结果（异步到达，Tab 提交时校验后拼入上屏文本）
-    completion: Option<CompletionHint>,
-    /// 临时英文输入缓冲（大写字母开头时进入）
-    english_buffer: Option<String>,
-    /// 中文引号配对状态（' 与 " 交替输出左右引号）
-    quote_pair: QuotePair,
+    /// 按键会话共享状态（英文缓冲/引号配对/补全/导航，与拼音同构）
+    compose: ComposeState,
 }
 
 impl Default for ShuangpinScheme {
@@ -66,162 +42,58 @@ impl Default for ShuangpinScheme {
 
 impl ShuangpinScheme {
     pub fn new() -> Self {
-        // 与拼音方案保持一致：构建语言模型并接入个人 Bigram（含落盘）
-        Self::with_dictionary(Box::new(RimeDict::from_builtin()))
+        // 与拼音方案保持一致：构建语言模型并接入个人 Bigram（含落盘）。
+        // 两方案共用同一 user_bigram.txt（音节图均为全拼，词对语义一致），
+        // 共享学习成果。
+        Self::with_dictionary(
+            Box::new(RimeDict::from_builtin()),
+            default_user_dict_dir().join("user_bigram.txt"),
+        )
     }
 
-    pub fn with_dictionary(dictionary: Box<dyn Dictionary>) -> Self {
-        // 个人 Bigram 持久化路径：与拼音方案共用用户目录下的同一文件
-        // （音节图均为全拼，词对语义一致，两方案共享学习成果）；
-        // 测试构建指向每次调用唯一且隔离的临时路径，避免读写真实用户数据，
-        // 也避免同进程内并行测试共用文件导致计数互相污染
-        #[cfg(test)]
-        let bigram_path = scheme_helpers::test_bigram_path("shuangpin");
-        #[cfg(not(test))]
-        let bigram_path = default_user_dict_dir().join("user_bigram.txt");
-        Self::with_dictionary_and_bigram(dictionary, bigram_path)
-    }
-
-    /// 指定个人 Bigram 路径的构造（测试用隔离落盘文件，避免并行测试共用文件
-    /// 导致计数互相污染；生产路径由 `with_dictionary` 传入用户目录路径）
-    pub(crate) fn with_dictionary_and_bigram(
-        dictionary: Box<dyn Dictionary>,
-        bigram_path: PathBuf,
-    ) -> Self {
+    /// 指定词典与个人 Bigram 落盘路径的构造。
+    /// Bigram 路径由调用方注入：生产传用户目录路径，测试传隔离临时路径，
+    /// 避免读写真实用户数据或并行测试共用文件导致计数互相污染。
+    pub fn with_dictionary(dictionary: Box<dyn Dictionary>, bigram_path: PathBuf) -> Self {
         let lm = dictionary.build_language_model();
         let mut scheme = Self {
             codec: ShuangpinCodec::new(),
             lm,
             dictionary,
             ranker: Box::new(SimpleRanker::new()),
-            user_dict: None,
-            user_freq_cache: FxHashMap::default(),
+            learning: UserLearning::new(bigram_path.clone()),
             last_query: None,
-            last_decoded: FxHashMap::default(),
             input_version: 0,
             cached_version: 0,
-            prev_commit: None,
-            last_bigram_save: None,
-            bigram_path: Some(bigram_path.clone()),
-            expanded: false,
-            selected_index: 0,
-            completion: None,
-            english_buffer: None,
-            quote_pair: QuotePair::new(),
+            compose: ComposeState::new(),
         };
         scheme.lm.load_user_bigram(&bigram_path);
         scheme
     }
 
     pub fn with_user_dict(mut self, user_dict: Arc<Mutex<UserDictionary>>) -> Self {
-        self.user_dict = Some(user_dict);
+        self.learning.with_user_dict(user_dict);
         self
     }
 
-    /// 获取用户词典引用（优先实例字段，回退全局单例）
-    fn user_dict_ref(&self) -> Option<Arc<Mutex<UserDictionary>>> {
-        self.user_dict.clone().or_else(global_user_dict)
-    }
-
-    fn record_user_commit(&mut self, text: &str) {
-        scheme_helpers::record_user_commit(
-            &self.codec.spaced_code(),
-            text,
+    /// 上屏学习路由（与拼音方案同构）：委托共享的 UserLearning
+    /// （方案侧补充 codec 与版本信息）。整句/混合候选按解码产物逐词学习；
+    /// 词级候选走精确匹配学习；音节图已全拼，word_codes 可直接学习，无须反查。
+    fn learn_commit(&mut self, text: &str) {
+        let versions_match = self.input_version == self.cached_version;
+        self.learning.learn_commit(
+            &mut self.lm,
             &*self.dictionary,
-            self.user_dict_ref(),
             SchemeId::Shuangpin,
-            &mut self.user_freq_cache,
+            &self.codec.spaced_code(),
+            versions_match,
+            text,
         );
     }
 
-    /// 上屏学习路由（与拼音方案同构）：整句/混合候选按解码产物逐词学习，
-    /// 词级候选仍走精确匹配学习。仅当候选缓存与当前输入一致时信任解码产物。
-    ///
-    /// Bigram 观测：词级候选只观测「上轮末词 → 本词」一次，记 times=2（直接点选，强信号）；
-    /// 整句/混合候选观测路径内所有相邻词对，统一记 times=1（整句上屏本身即一次选择）。
-    /// 音节图已全拼，word_codes 可直接学习，无须反查。
-    fn learn_commit(&mut self, text: &str) {
-        let decoded = if self.input_version == self.cached_version {
-            self.last_decoded.get(text).cloned()
-        } else {
-            None
-        };
-        match decoded {
-            Some(decoded) if decoded.is_partial || decoded.words.len() > 1 => {
-                scheme_helpers::record_sentence_commit(
-                    &decoded.words,
-                    &decoded.word_codes,
-                    self.user_dict_ref(),
-                    SchemeId::Shuangpin,
-                    &mut self.user_freq_cache,
-                );
-                // 句内相邻词对观测（顺带转移 times=1），并跨句连接上轮末词；
-                // 混合结果的拼音占位段编码为空，不是真实词，跳过以免污染 Bigram
-                let learned = scheme_helpers::learned_words(&decoded.words, &decoded.word_codes);
-                self.observe_sentence_bigrams(&learned, 1);
-            }
-            _ => {
-                self.record_user_commit(text);
-                self.observe_sentence_bigrams(&[text], 2);
-            }
-        }
-        self.maybe_save_bigram();
-    }
-
-    /// 对一段词序列做 Bigram 观测：先句首 (<s> → 首词)，再句内相邻词对；
-    /// 上轮上屏的末词（prev_commit）与本轮首词跨句连接一次。
-    /// 观测后更新 prev_commit 为本轮末词；空序列不改动上下文。
-    fn observe_sentence_bigrams(&mut self, words: &[&str], times: u32) {
-        if words.is_empty() {
-            return;
-        }
-        let mut prev: Option<String> = self.prev_commit.take();
-        for word in words {
-            self.lm
-                .observe_user_transition(prev.as_deref(), word, times);
-            prev = Some((*word).to_string());
-        }
-        self.prev_commit = prev;
-    }
-
-    /// Bigram 落盘防抖：间隔到期才写盘（与用户词典共用 SAVE_INTERVAL 节奏）
-    fn maybe_save_bigram(&mut self) {
-        if self.bigram_path.is_none() {
-            return;
-        }
-        let now = Instant::now();
-        if self
-            .last_bigram_save
-            .is_none_or(|t| now.duration_since(t) >= SAVE_INTERVAL)
-        {
-            self.flush_bigram();
-        }
-    }
-
-    /// 立即落盘个人 Bigram（绕过防抖），刷新防抖计时
+    /// 立即落盘个人 Bigram（方案被切走 / 引擎退出前调用）
     fn flush_bigram(&mut self) {
-        if let Some(path) = &self.bigram_path
-            && let Err(e) = self.lm.save_user_bigram(path)
-        {
-            debug!("save user bigram failed: {}", e);
-        }
-        self.last_bigram_save = Some(Instant::now());
-    }
-
-    /// 解码期用户词频预取：对音节图内词长 1..=MAX_WORD_SYLLABLES 的连续音节子编码
-    /// 查询用户词典，使句中位置的词（非首词）也获得 user_bonus（与拼音方案同构）
-    fn prefetch_user_freqs(&mut self, graph: &SyllableGraph) {
-        let Some(user_dict) = self.user_dict_ref() else {
-            return;
-        };
-        let sub_codes = scheme_helpers::collect_sub_codes(graph);
-        // 全程只加锁一次：子编码数可达数十个，逐编码加锁会反复争用互斥量
-        let user_dict = user_dict.lock().unwrap();
-        for code in sub_codes {
-            for cand in user_dict.lookup(SchemeId::Shuangpin, &code) {
-                self.user_freq_cache.entry(cand.text).or_insert(cand.score);
-            }
-        }
+        self.learning.flush_bigram(&mut self.lm);
     }
 
     fn current_candidates(&mut self) -> Vec<Candidate> {
@@ -242,66 +114,10 @@ impl ShuangpinScheme {
         let mut acc = scheme_helpers::CandidateSet::new(&mut candidates, &mut seen_texts);
 
         let graph = self.codec.syllable_graph();
-        let mut decoded_map: FxHashMap<String, DecodeResult> = FxHashMap::default();
-        if graph.total_len() > 0 {
-            // 解码前预取用户词频：句中子编码命中的用户词也能获得 user_bonus
-            self.prefetch_user_freqs(&graph);
-            let decoder = GraphDecoder::new(&*self.dictionary)
-                .with_lm(&self.lm)
-                .with_user_freqs(&self.user_freq_cache);
-            let decode_results = decoder.decode(&graph);
-            for result in decode_results {
-                // 缓存解码产物：上屏时按选中文本反查候选来源（整句 vs 词级）
-                decoded_map.insert(result.text.clone(), result.clone());
-                let is_partial = result.is_partial || has_pending;
-                let comment = if is_partial {
-                    Some("组合".to_string())
-                } else {
-                    Some("整句".to_string())
-                };
-                acc.push(result.text, (result.score * 100.0) as i64, comment);
-            }
-        }
-        let decode_elapsed = started.elapsed();
-
-        let t = Instant::now();
-        let queries: Vec<&String> = if spaced_code == full_code {
-            vec![&spaced_code]
-        } else {
-            vec![&spaced_code, &full_code]
-        };
-        for query in queries {
-            if query.is_empty() {
-                continue;
-            }
-            for cand in self.dictionary.prefix_lookup(query) {
-                acc.push_or_replace(cand.text, cand.score, cand.comment);
-            }
-        }
-        let prefix_elapsed = t.elapsed();
-
-        let t = Instant::now();
-        if let Some(pending_query) = self.codec.spaced_code_with_pending_initial() {
-            for cand in self.dictionary.prefix_lookup(&pending_query) {
-                acc.push_or_boost(
-                    cand.text.clone(),
-                    cand.score + 5000,
-                    Some("整句".to_string()),
-                );
-            }
-        }
-        let pending_prefix_elapsed = t.elapsed();
-
-        let t = Instant::now();
-        if let Some(ref ud) = self.user_dict_ref() {
-            let user_cands = ud.lock().unwrap().lookup(SchemeId::Shuangpin, &spaced_code);
-            for cand in user_cands {
-                self.user_freq_cache.insert(cand.text.clone(), cand.score);
-                let boost = scheme_helpers::user_boost(cand.score);
-                acc.push_or_boost(cand.text, boost, Some("用户".to_string()));
-            }
-        }
-        let userdb_elapsed = t.elapsed();
+        let (decoded_map, decode_elapsed) = self.decode_layer(&graph, has_pending, &mut acc);
+        let prefix_elapsed = self.prefix_layer(&full_code, &spaced_code, &mut acc);
+        let pending_prefix_elapsed = self.pending_prefix_layer(&mut acc);
+        let userdb_elapsed = self.user_dict_layer(&spaced_code, &mut acc);
 
         // === 排序 ===
         // 当刚好完整切分时，字数等于音节数的候选优先。
@@ -310,7 +126,7 @@ impl ShuangpinScheme {
         let t = Instant::now();
         let syllable_count = spaced_code.split_whitespace().count();
         let is_fully_segmented =
-            !spaced_code.is_empty() && full_code == spaced_code.replace(" ", "");
+            !spaced_code.is_empty() && full_code == spaced_code.replace(' ', "");
         let eff_syl_count = if has_pending {
             syllable_count + 1
         } else {
@@ -343,16 +159,113 @@ impl ShuangpinScheme {
         );
 
         self.last_query = Some((input_code, candidates.clone()));
-        self.last_decoded = decoded_map;
+        self.learning.last_decoded = decoded_map;
         self.cached_version = self.input_version;
         candidates
+    }
+
+    /// 整句解码层：音节图解码产出整句/组合候选；预取用户词频后送 GraphDecoder。
+    /// pending 存在时（末音节未完结）解码结果一律视为"组合"。
+    /// 返回 (text -> 解码产物, 耗时)，解码产物供上屏时反查候选来源。
+    fn decode_layer(
+        &mut self,
+        graph: &SyllableGraph,
+        has_pending: bool,
+        acc: &mut scheme_helpers::CandidateSet<'_>,
+    ) -> (FxHashMap<String, DecodeResult>, Duration) {
+        let started = Instant::now();
+        let mut decoded_map: FxHashMap<String, DecodeResult> = FxHashMap::default();
+        if graph.total_len() > 0 {
+            // 解码前预取用户词频：句中子编码命中的用户词也能获得 user_bonus
+            self.learning
+                .prefetch_user_freqs(graph, SchemeId::Shuangpin);
+            let decoder = GraphDecoder::new(&*self.dictionary)
+                .with_lm(&self.lm)
+                .with_user_freqs(&self.learning.user_freq_cache);
+            let decode_results = decoder.decode(graph);
+            for result in decode_results {
+                // 缓存解码产物：上屏时按选中文本反查候选来源（整句 vs 词级）
+                decoded_map.insert(result.text.clone(), result.clone());
+                let is_partial = result.is_partial || has_pending;
+                let comment = if is_partial {
+                    Some("组合".to_string())
+                } else {
+                    Some("整句".to_string())
+                };
+                acc.push(result.text, (result.score * 100.0) as i64, comment);
+            }
+        }
+        (decoded_map, started.elapsed())
+    }
+
+    /// 前缀匹配层：词库前缀查询（空格分隔与连续编码不同时各查一次，相同则合并）。
+    /// 返回耗时。
+    fn prefix_layer(
+        &mut self,
+        full_code: &str,
+        spaced_code: &str,
+        acc: &mut scheme_helpers::CandidateSet<'_>,
+    ) -> Duration {
+        let t = Instant::now();
+        let queries: Vec<&str> = if spaced_code == full_code {
+            vec![spaced_code]
+        } else {
+            vec![spaced_code, full_code]
+        };
+        for query in queries {
+            if query.is_empty() {
+                continue;
+            }
+            for cand in self.dictionary.prefix_lookup(query) {
+                acc.push_or_replace(cand.text, cand.score, cand.comment);
+            }
+        }
+        t.elapsed()
+    }
+
+    /// pending 前缀层：末音节未完结时按"已完结音节 + pending 声母"查询，
+    /// 结果加固定 boost 使其优先（典型场景：'uuy' 的 'y'→下一字声母）。
+    /// 返回耗时。
+    fn pending_prefix_layer(&mut self, acc: &mut scheme_helpers::CandidateSet<'_>) -> Duration {
+        let t = Instant::now();
+        if let Some(pending_query) = self.codec.spaced_code_with_pending_initial() {
+            for cand in self.dictionary.prefix_lookup(&pending_query) {
+                acc.push_or_boost(
+                    cand.text.clone(),
+                    cand.score + 5000,
+                    Some("整句".to_string()),
+                );
+            }
+        }
+        t.elapsed()
+    }
+
+    /// 用户词典层：精确查询命中写入词频缓存，并带 user_bonus 并入候选。
+    /// 返回耗时。
+    fn user_dict_layer(
+        &mut self,
+        spaced_code: &str,
+        acc: &mut scheme_helpers::CandidateSet<'_>,
+    ) -> Duration {
+        let t = Instant::now();
+        if let Some(ud) = self.learning.user_dict_ref() {
+            let user_cands = ud.lock().unwrap().lookup(SchemeId::Shuangpin, spaced_code);
+            for cand in user_cands {
+                self.learning
+                    .user_freq_cache
+                    .insert(cand.text.clone(), cand.score);
+                let boost = scheme_helpers::user_boost(cand.score);
+                acc.push_or_boost(cand.text, boost, Some("用户".to_string()));
+            }
+        }
+        t.elapsed()
     }
 
     /// 提交当前编码：优先返回当前选中的候选词，否则返回编码本身。
     fn commit_current_input(&mut self) -> String {
         let candidates = self.current_candidates();
         let text = if let Some(text) =
-            scheme_helpers::pick_candidate_text(&candidates, self.selected_index)
+            scheme_helpers::pick_candidate_text(&candidates, self.compose.selected_index)
         {
             self.learn_commit(&text);
             text
@@ -367,9 +280,56 @@ impl ShuangpinScheme {
     /// 重置输入编码与 UI 状态，但不触碰补全/英文缓冲等跨合成状态。
     fn reset_codec_state(&mut self) {
         self.codec.reset();
-        self.expanded = false;
-        self.selected_index = 0;
-        self.last_decoded.clear();
+        self.compose.expanded = false;
+        self.compose.selected_index = 0;
+        self.learning.clear_decoded();
+    }
+}
+
+impl scheme_helpers::SchemeKeyCore for ShuangpinScheme {
+    fn compose(&self) -> &ComposeState {
+        &self.compose
+    }
+
+    fn compose_mut(&mut self) -> &mut ComposeState {
+        &mut self.compose
+    }
+
+    fn codec_mut(&mut self) -> &mut dyn Codec {
+        &mut self.codec
+    }
+
+    fn composing_code(&self) -> String {
+        // 双拼的展示/回退上屏编码是原始按键串（用户所见即所输）
+        self.codec.code().to_string()
+    }
+
+    fn on_codec_changed(&mut self) {
+        self.input_version += 1;
+    }
+
+    fn reset_input(&mut self) {
+        self.reset_codec_state();
+    }
+
+    fn clear_query_cache(&mut self) {
+        self.last_query = None;
+    }
+
+    fn candidates_now(&mut self) -> Vec<Candidate> {
+        self.current_candidates()
+    }
+
+    fn choose_candidate(&mut self, index: usize) -> Option<SchemeResult> {
+        InputScheme::select_candidate(self, index)
+    }
+
+    fn commit_current(&mut self) -> String {
+        self.commit_current_input()
+    }
+
+    fn learn_text(&mut self, text: &str) {
+        self.learn_commit(text)
     }
 }
 
@@ -383,202 +343,7 @@ impl InputScheme for ShuangpinScheme {
     }
 
     fn handle_key(&mut self, key: &KeyEvent, ctx: &InputContext) -> SchemeResult {
-        if key.state != KeyState::Press {
-            return SchemeResult::Ignored;
-        }
-
-        // 临时英文模式优先处理
-        if let Some(result) =
-            scheme_helpers::handle_temporary_english_key(&mut self.english_buffer, key)
-        {
-            return result;
-        }
-
-        match key.key.as_str() {
-            "Backspace" => {
-                if self.codec.pop() {
-                    self.input_version += 1;
-                    let code = self.codec.code().to_string();
-                    let candidates = self.current_candidates();
-                    self.selected_index = 0;
-                    return SchemeResult::Composing {
-                        code,
-                        candidates,
-                        selected_index: self.selected_index,
-                        expanded: self.expanded,
-                    };
-                }
-                self.reset_codec_state();
-                return SchemeResult::Committed {
-                    text: String::new(),
-                    temporary_english: false,
-                };
-            }
-            "Escape" => {
-                // 无活动编码时透传给应用（Linux 非合成态会把 Esc 直接送引擎，
-                // 吞掉会丢失应用自身的 Esc）；有活动编码时取消输入（通知平台层
-                // 结束合成并隐藏候选窗）。
-                if self.codec.full_code().is_empty() {
-                    return SchemeResult::Ignored;
-                }
-                self.reset_codec_state();
-                return SchemeResult::Cancelled;
-            }
-            "Space" => {
-                let candidates = self.current_candidates();
-                let (text, temporary_english) = if let Some(text) =
-                    scheme_helpers::pick_candidate_text(&candidates, self.selected_index)
-                {
-                    self.learn_commit(&text);
-                    (text, false)
-                } else {
-                    // 无候选时原样上屏编码：这是键盘输入的英文串（方案编码仅
-                    // 由 ASCII 字母构成），上屏后语境必为英文。与 Enter 一样
-                    // 视为临时英文结束上屏，让平台层以英文为基线锁定自动切换，
-                    // 避免紧随其后的中→英自动切换把用户拉入全英文模式。
-                    // 空编码上屏（仅尾部空格）不锁定。
-                    let code = self.codec.code().to_string();
-                    (format!("{} ", code), !code.is_empty())
-                };
-                self.reset_codec_state();
-                self.last_query = None;
-                return SchemeResult::Committed {
-                    text,
-                    temporary_english,
-                };
-            }
-            "Enter" => {
-                // Enter 原样上屏编码：同无候选 Space，视为临时英文结束上屏，
-                // 让平台层以英文为基线锁定自动切换。空编码不锁定。
-                let code = self.codec.code().to_string();
-                let temporary_english = !code.is_empty();
-                self.reset_codec_state();
-                return SchemeResult::Committed {
-                    text: code,
-                    temporary_english,
-                };
-            }
-            "Tab" => {
-                // 整句上屏：校验 LLM 补全仍匹配当前编码与选中项，匹配则拼入
-                let candidates = self.current_candidates();
-                let Some(base) =
-                    scheme_helpers::pick_candidate_text(&candidates, self.selected_index)
-                else {
-                    return SchemeResult::Ignored;
-                };
-                // 只记录选中词部分上屏词频，LLM 预测的补全部分不写入用户词典，
-                // 避免模型输出污染候选排序（须在 base 被 move 进 text 前记录）
-                self.learn_commit(&base);
-                let text = if let Some(hint) = &self.completion
-                    && hint.matches(self.codec.code(), self.selected_index)
-                {
-                    format!("{}{}", base, hint.text)
-                } else {
-                    base
-                };
-                self.reset_codec_state();
-                self.last_query = None;
-                self.completion = None;
-                return SchemeResult::Committed {
-                    text,
-                    temporary_english: false,
-                };
-            }
-            "ArrowLeft" | "ArrowRight" | "ArrowDown" | "ArrowUp" => {
-                let candidates = self.current_candidates();
-                if let Some(result) = scheme_helpers::handle_arrow_key(
-                    &key.key,
-                    self.codec.code().to_string(),
-                    candidates,
-                    &mut self.selected_index,
-                    &mut self.expanded,
-                ) {
-                    return result;
-                }
-                return SchemeResult::Ignored;
-            }
-            "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
-                let code = self.codec.code().to_string();
-                let candidates = self.current_candidates();
-                match scheme_helpers::handle_digit_key(
-                    &code,
-                    key,
-                    &candidates,
-                    self.selected_index,
-                    self.expanded,
-                ) {
-                    scheme_helpers::DigitKeyAction::Direct(result) => return result,
-                    scheme_helpers::DigitKeyAction::Select(index) => {
-                        self.expanded = false;
-                        return self
-                            .select_candidate(index)
-                            .unwrap_or(SchemeResult::Ignored);
-                    }
-                    scheme_helpers::DigitKeyAction::Ignore => return SchemeResult::Ignored,
-                }
-            }
-            _ => {}
-        }
-
-        if key.key.len() != 1 {
-            return SchemeResult::Ignored;
-        }
-        let ch = key.key.chars().next().unwrap();
-        // 开始输入时，如果按住 Shift 或 CapsLock，进入临时英文模式
-        if self.codec.code().is_empty()
-            && ch.is_ascii_alphabetic()
-            && (key.modifiers.shift || key.modifiers.capslock)
-        {
-            self.english_buffer = Some(ch.to_string());
-            return SchemeResult::Composing {
-                code: ch.to_string(),
-                candidates: vec![],
-                selected_index: 0,
-                expanded: false,
-            };
-        }
-        // 编码为空时分号键直接输出中文分号（避免被当作双拼编码键"ing"）
-        if self.codec.code().is_empty() && ch == ';' {
-            return SchemeResult::Committed {
-                text: "；".to_string(),
-                temporary_english: false,
-            };
-        }
-        match self.codec.push(ch) {
-            CodecState::Accepted | CodecState::Complete => {
-                self.input_version += 1;
-                let code = self.codec.code().to_string();
-                let candidates = self.current_candidates();
-                self.selected_index = 0;
-                self.expanded = false;
-                SchemeResult::Composing {
-                    code,
-                    candidates,
-                    selected_index: self.selected_index,
-                    expanded: self.expanded,
-                }
-            }
-            CodecState::Rejected => {
-                let Some(cn) = scheme_helpers::convert_to_cn_punct(ch, &mut self.quote_pair, ctx)
-                else {
-                    return SchemeResult::Ignored;
-                };
-                let committed = if self.codec.code().is_empty() {
-                    String::new()
-                } else {
-                    self.commit_current_input()
-                };
-                let text = if committed.is_empty() {
-                    cn.to_string()
-                } else {
-                    format!("{}{}", committed, cn)
-                };
-                SchemeResult::Committed {
-                    text,
-                    temporary_english: false,
-                }
-            }
-        }
+        scheme_helpers::dispatch_key(self, key, ctx)
     }
 
     fn select_candidate(&mut self, index: usize) -> Option<SchemeResult> {
@@ -597,14 +362,14 @@ impl InputScheme for ShuangpinScheme {
     }
 
     fn update_completion(&mut self, completion: Option<CompletionHint>) {
-        self.completion = completion;
+        self.compose.completion = completion;
     }
 
     /// 方案被切走 / 引擎退出前立即落盘：绕过防抖写个人 Bigram，
     /// 并刷写用户词典，避免防抖窗口内的学习成果丢失
     fn flush_pending(&mut self) {
         self.flush_bigram();
-        if let Some(user_dict) = self.user_dict_ref() {
+        if let Some(user_dict) = self.learning.user_dict_ref() {
             user_dict.lock().unwrap().flush();
         }
     }
@@ -613,20 +378,25 @@ impl InputScheme for ShuangpinScheme {
         self.codec.reset();
         self.input_version += 1;
         self.last_query = None;
-        self.last_decoded.clear();
-        self.expanded = false;
-        self.selected_index = 0;
-        self.completion = None;
-        self.english_buffer = None;
-        self.quote_pair.reset();
+        self.learning.clear_decoded();
+        self.compose.reset();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RawEntry;
     use crate::{Engine, PinyinScheme, ShuangpinScheme};
     use black_hole_shared::{EngineCommand, InputContext, KeyEvent, KeyState, Modifiers};
+    use std::env;
+    use std::path::Path;
+
+    /// 每次调用生成唯一且隔离的临时 Bigram 路径，
+    /// 避免并行测试共用文件导致计数互相污染
+    fn isolated_bigram_path() -> PathBuf {
+        scheme_helpers::test_bigram_path("shuangpin")
+    }
 
     fn key_event(key: &str) -> KeyEvent {
         KeyEvent {
@@ -802,7 +572,7 @@ mod tests {
         // 模拟 RIME 词库：le -> 了，leng -> 冷
         let dict = build_dict(&[("le", "了", 100), ("leng", "冷", 200)]);
 
-        let mut scheme = ShuangpinScheme::with_dictionary(Box::new(dict));
+        let mut scheme = ShuangpinScheme::with_dictionary(Box::new(dict), isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 双拼输入 "le" -> 全拼 "le"
@@ -854,7 +624,7 @@ mod tests {
         }
 
         let dict = RimeDict::from_rime_dict_cached(dict_path, env::temp_dir()).unwrap();
-        let mut scheme = ShuangpinScheme::with_dictionary(Box::new(dict));
+        let mut scheme = ShuangpinScheme::with_dictionary(Box::new(dict), isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 双拼输入 "le" -> 全拼 "le"
@@ -878,7 +648,7 @@ mod tests {
         // 只插入 "leng"，不插入 "le"
         let dict = build_dict(&[("leng", "冷", 200), ("lei", "类", 150)]);
 
-        let mut scheme = ShuangpinScheme::with_dictionary(Box::new(dict));
+        let mut scheme = ShuangpinScheme::with_dictionary(Box::new(dict), isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         for ch in ["l", "e"] {
@@ -914,7 +684,10 @@ mod tests {
             RimeDict::from_rime_dict_cached(dict_path, &cache_dir).expect("加载外部词典失败");
 
         // 拼音模式下输入 "le"
-        let mut pinyin_engine = Engine::new(Box::new(PinyinScheme::with_dictionary(pinyin_dict)));
+        let mut pinyin_engine = Engine::new(Box::new(PinyinScheme::with_dictionary(
+            pinyin_dict,
+            isolated_bigram_path(),
+        )));
         for ch in ["l", "e"] {
             let _ = pinyin_engine.process(&EngineCommand::Key(key_event(ch)), &ctx);
         }
@@ -929,6 +702,7 @@ mod tests {
         // 双拼模式下输入 "le"
         let mut shuangpin_engine = Engine::new(Box::new(ShuangpinScheme::with_dictionary(
             Box::new(shuangpin_dict),
+            isolated_bigram_path(),
         )));
         for ch in ["l", "e"] {
             let _ = shuangpin_engine.process(&EngineCommand::Key(key_event(ch)), &ctx);
@@ -956,8 +730,8 @@ mod tests {
         let dict = build_dict(&[("shu", "书", 200), ("shuo", "说", 100)]);
 
         let user_dict = Arc::new(Mutex::new(UserDictionary::open_in_memory()));
-        let mut scheme =
-            ShuangpinScheme::with_dictionary(Box::new(dict)).with_user_dict(user_dict.clone());
+        let mut scheme = ShuangpinScheme::with_dictionary(Box::new(dict), isolated_bigram_path())
+            .with_user_dict(user_dict.clone());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 第一次输入 uu -> shu
@@ -966,7 +740,10 @@ mod tests {
         }
 
         // 模拟用户从前缀匹配中选择了“说”（其真实编码是 shuo，不是 shu）
-        scheme.record_user_commit("说");
+        let code = scheme.codec.spaced_code();
+        scheme
+            .learning
+            .record_user_commit(&code, "说", &*scheme.dictionary, SchemeId::Shuangpin);
         scheme.codec.reset();
 
         // 再次输入 uu
@@ -975,7 +752,7 @@ mod tests {
         }
 
         let candidates = scheme.current_candidates();
-        let first = candidates.first().map(|c| c.text.as_str()).unwrap_or("");
+        let first = candidates.first().map_or("", |c| c.text.as_str());
         assert_eq!(
             first, "书",
             "不精确匹配的用户选择不应污染当前编码的首选；实际首选为 '{}'，候选: {:?}",
@@ -1009,7 +786,7 @@ mod tests {
             ("ni", "铌", 100),
             ("ni", "嫟", 100),
         ]);
-        let mut scheme = ShuangpinScheme::with_dictionary(Box::new(dict));
+        let mut scheme = ShuangpinScheme::with_dictionary(Box::new(dict), isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         for ch in ["n", "i"] {
@@ -1042,7 +819,7 @@ mod tests {
     fn test_raw_code_commit_flags_as_temporary_english() {
         // 空词典：任何编码都无候选
         let dict = build_dict(&[]);
-        let mut scheme = ShuangpinScheme::with_dictionary(Box::new(dict));
+        let mut scheme = ShuangpinScheme::with_dictionary(Box::new(dict), isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 无候选 Space：原样上屏编码，视为临时英文性质上屏
@@ -1079,7 +856,7 @@ mod tests {
     #[test]
     fn test_shuangpin_tab_commits_with_completion() {
         let dict = build_dict(&[("shu", "书", 200)]);
-        let mut scheme = ShuangpinScheme::with_dictionary(Box::new(dict));
+        let mut scheme = ShuangpinScheme::with_dictionary(Box::new(dict), isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 输入 uu -> shu，首选应为 "书"
@@ -1130,8 +907,8 @@ mod tests {
         // 全拼词条：shu(书/输) fa(法/发) -> shufa 组合候选
         let dict = build_dict(&[("shu fa", "书法", 120), ("shu", "书", 80), ("fa", "法", 60)]);
         let user_dict = Arc::new(Mutex::new(UserDictionary::open_in_memory()));
-        let mut scheme =
-            ShuangpinScheme::with_dictionary(Box::new(dict)).with_user_dict(user_dict.clone());
+        let mut scheme = ShuangpinScheme::with_dictionary(Box::new(dict), isolated_bigram_path())
+            .with_user_dict(user_dict.clone());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 小鹤双拼 "uu" = shu，"fa" = 声母 f + 韵母 a 键
@@ -1161,7 +938,7 @@ mod tests {
     #[test]
     fn test_shuangpin_cross_sentence_bigram() {
         let dict = build_dict(&[("shu", "书", 80), ("fa", "法", 60)]);
-        let mut scheme = ShuangpinScheme::with_dictionary(Box::new(dict));
+        let mut scheme = ShuangpinScheme::with_dictionary(Box::new(dict), isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 第一轮上屏 "书"（uu = shu）
@@ -1189,8 +966,8 @@ mod tests {
     fn test_shuangpin_learned_word_hits_user_layer() {
         let dict = build_dict(&[("shu fa", "书法", 120), ("shu", "书", 80), ("fa", "法", 60)]);
         let user_dict = Arc::new(Mutex::new(UserDictionary::open_in_memory()));
-        let mut scheme =
-            ShuangpinScheme::with_dictionary(Box::new(dict)).with_user_dict(user_dict.clone());
+        let mut scheme = ShuangpinScheme::with_dictionary(Box::new(dict), isolated_bigram_path())
+            .with_user_dict(user_dict.clone());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 先整句上屏 书法
@@ -1222,7 +999,7 @@ mod tests {
     #[test]
     fn test_shuangpin_escape_keeps_cross_sentence_context() {
         let dict = build_dict(&[("shu", "书", 80), ("fa", "法", 60)]);
-        let mut scheme = ShuangpinScheme::with_dictionary(Box::new(dict));
+        let mut scheme = ShuangpinScheme::with_dictionary(Box::new(dict), isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 第一轮上屏 "书"
@@ -1255,8 +1032,8 @@ mod tests {
     fn test_shuangpin_prefetch_user_freqs() {
         let dict = build_dict(&[("shu fa", "书法", 120), ("shu", "书", 80), ("fa", "法", 60)]);
         let user_dict = Arc::new(Mutex::new(UserDictionary::open_in_memory()));
-        let mut scheme =
-            ShuangpinScheme::with_dictionary(Box::new(dict)).with_user_dict(user_dict.clone());
+        let mut scheme = ShuangpinScheme::with_dictionary(Box::new(dict), isolated_bigram_path())
+            .with_user_dict(user_dict.clone());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 整句上屏一次，学到 (shu fa, 书法)
@@ -1276,9 +1053,9 @@ mod tests {
         }
         let _ = scheme.current_candidates();
         assert!(
-            scheme.user_freq_cache.contains_key("书法"),
+            scheme.learning.user_freq_cache.contains_key("书法"),
             "双拼预取应把已学词写入 user_freq_cache，实际: {:?}",
-            scheme.user_freq_cache
+            scheme.learning.user_freq_cache
         );
     }
 
@@ -1291,7 +1068,7 @@ mod tests {
 
         // 第一个实例：上屏 书 + 法，产生跨句观测并显式落盘（防抖窗口内不自动写）
         {
-            let mut scheme = ShuangpinScheme::with_dictionary_and_bigram(
+            let mut scheme = ShuangpinScheme::with_dictionary(
                 Box::new(build_dict(&[("shu", "书", 80), ("fa", "法", 60)])),
                 bigram_path.clone(),
             );
@@ -1309,7 +1086,7 @@ mod tests {
         }
 
         // 新实例（模拟重启）：加载落盘数据后跨句转移评分应仍生效
-        let restarted = ShuangpinScheme::with_dictionary_and_bigram(Box::new(dict), bigram_path);
+        let restarted = ShuangpinScheme::with_dictionary(Box::new(dict), bigram_path);
         assert!(restarted.lm.has_user_data(), "重启后应从磁盘恢复个人数据");
         let reference = LanguageModel::new();
         assert!(

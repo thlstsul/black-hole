@@ -1,25 +1,16 @@
-#[cfg(test)]
-use crate::RawEntry;
-#[cfg(not(test))]
-use crate::default_user_dict_dir;
-use crate::punctuation::QuotePair;
 use crate::scheme_helpers;
-use crate::user_dict::SAVE_INTERVAL;
+use crate::scheme_helpers::ComposeState;
+use crate::user_learning::UserLearning;
 use crate::{
-    Codec, CodecState, DecodeResult, Dictionary, GraphDecoder, InputScheme, LanguageModel,
-    PinyinCodec, RimeDict, SyllableGraph, UserDictionary, global_user_dict, sort_candidates,
+    Codec, DecodeResult, Dictionary, GraphDecoder, InputScheme, LanguageModel, PinyinCodec,
+    RimeDict, SyllableGraph, UserDictionary, default_user_dict_dir, sort_candidates,
 };
 use black_hole_shared::{
-    Candidate, CompletionHint, InputContext, KeyEvent, KeyState, SchemeId, SchemeResult,
+    Candidate, CompletionHint, InputContext, KeyEvent, SchemeId, SchemeResult,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
-#[cfg(test)]
-use std::env;
-#[cfg(test)]
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 use tracing::debug;
 
 /// 拼音输入方案
@@ -27,34 +18,16 @@ pub struct PinyinScheme {
     codec: PinyinCodec,
     dictionary: Box<dyn Dictionary>,
     lm: LanguageModel,
-    user_dict: Option<Arc<Mutex<UserDictionary>>>,
-    /// 缓存用户词频（避免每次查询 SQLite）
-    user_freq_cache: FxHashMap<String, i64>,
+    /// 用户词典/词频缓存/解码产物/Bigram 观测与落盘（与双拼方案共享实现）
+    learning: UserLearning,
     /// 优化：缓存最近一次查询结果，避免重复查询
     last_query: Option<(String, Vec<Candidate>)>,
-    /// 与 last_query 同版本缓存的解码产物（text -> words/word_codes/is_partial），
-    /// 上屏时按选中文本反查判定候选来源（整句 vs 词级），供逐词学习使用
-    last_decoded: FxHashMap<String, DecodeResult>,
     /// 输入版本号，每次编码变化时递增，不变时跳过重复计算
     input_version: u64,
     /// 已缓存候选对应的版本号
     cached_version: u64,
-    /// 候选窗是否展开为完整列表
-    expanded: bool,
-    /// 当前选中的候选索引
-    selected_index: usize,
-    /// LLM 整句补全结果（异步到达，Tab 提交时校验后拼入上屏文本）
-    completion: Option<CompletionHint>,
-    /// 临时英文输入缓冲（大写字母开头时进入）
-    english_buffer: Option<String>,
-    /// 中文引号配对状态（' 与 " 交替输出左右引号）
-    quote_pair: QuotePair,
-    /// 上一轮上屏的末词（跨句 Bigram 上下文）：Escape/Reset 不清空，方案切换时清空
-    prev_commit: Option<String>,
-    /// Bigram 落盘防抖计时（复用 SAVE_INTERVAL 节奏）
-    last_bigram_save: Option<Instant>,
-    /// 个人 Bigram 持久化路径（with_dictionary 时确定；None 表示不落盘）
-    bigram_path: Option<PathBuf>,
+    /// 按键会话共享状态（英文缓冲/引号配对/补全/导航，与双拼同构）
+    compose: ComposeState,
 }
 
 impl Default for PinyinScheme {
@@ -65,161 +38,54 @@ impl Default for PinyinScheme {
 
 impl PinyinScheme {
     pub fn new() -> Self {
-        Self::with_dictionary(Arc::new(RimeDict::from_builtin()))
+        Self::with_dictionary(
+            Arc::new(RimeDict::from_builtin()),
+            default_user_dict_dir().join("user_bigram.txt"),
+        )
     }
 
-    pub fn with_dictionary(dict: Arc<RimeDict>) -> Self {
-        // 个人 Bigram 持久化路径：与用户词典同目录；
-        // 测试构建指向每次调用唯一且隔离的临时路径，避免读写真实用户数据，
-        // 也避免同进程内并行测试共用文件导致计数互相污染
-        #[cfg(test)]
-        let bigram_path = scheme_helpers::test_bigram_path("pinyin");
-        #[cfg(not(test))]
-        let bigram_path = default_user_dict_dir().join("user_bigram.txt");
-        Self::with_dictionary_and_bigram(dict, bigram_path)
-    }
-
-    /// 指定个人 Bigram 路径的构造（测试用隔离落盘文件，避免并行测试共用文件
-    /// 导致计数互相污染；生产路径由 `with_dictionary` 传入用户目录路径）
-    pub(crate) fn with_dictionary_and_bigram(dict: Arc<RimeDict>, bigram_path: PathBuf) -> Self {
+    /// 指定词典与个人 Bigram 落盘路径的构造。
+    /// Bigram 路径由调用方注入：生产传用户目录路径，测试传隔离临时路径，
+    /// 避免读写真实用户数据或并行测试共用文件导致计数互相污染。
+    pub fn with_dictionary(dict: Arc<RimeDict>, bigram_path: PathBuf) -> Self {
         let lm = dict.build_language_model();
         let mut scheme = Self {
             codec: PinyinCodec::new(),
             dictionary: Box::new(dict),
             lm,
-            user_dict: None,
-            user_freq_cache: FxHashMap::default(),
+            learning: UserLearning::new(bigram_path.clone()),
             last_query: None,
-            last_decoded: FxHashMap::default(),
             input_version: 0,
             cached_version: 0,
-            expanded: false,
-            selected_index: 0,
-            completion: None,
-            english_buffer: None,
-            quote_pair: QuotePair::new(),
-            prev_commit: None,
-            last_bigram_save: None,
-            bigram_path: Some(bigram_path.clone()),
+            compose: ComposeState::new(),
         };
         scheme.lm.load_user_bigram(&bigram_path);
         scheme
     }
 
     pub fn with_user_dict(mut self, user_dict: Arc<Mutex<UserDictionary>>) -> Self {
-        self.user_dict = Some(user_dict);
+        self.learning.with_user_dict(user_dict);
         self
     }
 
-    /// 获取用户词典引用（优先实例字段，回退全局单例）
-    fn user_dict_ref(&self) -> Option<Arc<Mutex<UserDictionary>>> {
-        self.user_dict.clone().or_else(global_user_dict)
-    }
-
-    fn record_user_commit(&mut self, text: &str) {
-        scheme_helpers::record_user_commit(
-            &self.codec.spaced_code(),
-            text,
+    /// 上屏学习路由：委托共享的 UserLearning（方案侧补充 codec 与版本信息）。
+    /// 整句/混合候选按解码产物逐词学习；词级候选走精确匹配学习；
+    /// 仅当候选缓存与当前输入版本一致时信任解码产物（防陈旧路由）。
+    fn learn_commit(&mut self, text: &str) {
+        let versions_match = self.input_version == self.cached_version;
+        self.learning.learn_commit(
+            &mut self.lm,
             &*self.dictionary,
-            self.user_dict_ref(),
             SchemeId::Pinyin,
-            &mut self.user_freq_cache,
+            &self.codec.spaced_code(),
+            versions_match,
+            text,
         );
     }
 
-    /// 上屏学习路由：整句/混合候选按解码产物逐词学习，
-    /// 词级候选仍走精确匹配学习（复用 record_user_commit）。
-    /// 仅当候选缓存与当前输入版本一致时信任解码产物（防陈旧路由）。
-    ///
-    /// 同时做 Bigram 观测：词级候选只观测「上轮末词 → 本词」一次，记 times=2
-    /// （用户直接点选，强信号）；整句/混合候选观测路径内所有相邻词对，统一记 times=1
-    /// （整句上屏本身即一次选择，不再区分其中的某条转移）。两者都会与上轮末词跨句连接。
-    fn learn_commit(&mut self, text: &str) {
-        let decoded = if self.input_version == self.cached_version {
-            self.last_decoded.get(text).cloned()
-        } else {
-            None
-        };
-        match decoded {
-            Some(decoded) if decoded.is_partial || decoded.words.len() > 1 => {
-                scheme_helpers::record_sentence_commit(
-                    &decoded.words,
-                    &decoded.word_codes,
-                    self.user_dict_ref(),
-                    SchemeId::Pinyin,
-                    &mut self.user_freq_cache,
-                );
-                // 句内相邻词对观测（顺带转移 times=1），并跨句连接上轮末词；
-                // 混合结果的拼音占位段编码为空，不是真实词，跳过以免污染 Bigram
-                let learned = scheme_helpers::learned_words(&decoded.words, &decoded.word_codes);
-                self.observe_sentence_bigrams(&learned, 1);
-            }
-            _ => {
-                self.record_user_commit(text);
-                // 点选的词是强信号，times=2
-                self.observe_sentence_bigrams(&[text], 2);
-            }
-        }
-        self.maybe_save_bigram();
-    }
-
-    /// 对一段词序列做 Bigram 观测：先句首 (<s> → 首词)，再句内相邻词对；
-    /// 上轮上屏的末词（prev_commit）与本轮首词跨句连接一次。
-    /// 观测后更新 prev_commit 为本轮末词；空序列不改动上下文。
-    fn observe_sentence_bigrams(&mut self, words: &[&str], times: u32) {
-        if words.is_empty() {
-            return;
-        }
-        let mut prev: Option<String> = self.prev_commit.take();
-        for word in words {
-            self.lm
-                .observe_user_transition(prev.as_deref(), word, times);
-            prev = Some((*word).to_string());
-        }
-        self.prev_commit = prev;
-    }
-
-    /// Bigram 落盘防抖：间隔到期才写盘（与用户词典共用 SAVE_INTERVAL 节奏）
-    fn maybe_save_bigram(&mut self) {
-        if self.bigram_path.is_none() {
-            return;
-        }
-        let now = Instant::now();
-        if self
-            .last_bigram_save
-            .is_none_or(|t| now.duration_since(t) >= SAVE_INTERVAL)
-        {
-            self.flush_bigram();
-        }
-    }
-
-    /// 立即落盘个人 Bigram（绕过防抖），刷新防抖计时
+    /// 立即落盘个人 Bigram（方案被切走 / 引擎退出前调用）
     fn flush_bigram(&mut self) {
-        if let Some(path) = &self.bigram_path
-            && let Err(e) = self.lm.save_user_bigram(path)
-        {
-            debug!("save user bigram failed: {}", e);
-        }
-        self.last_bigram_save = Some(Instant::now());
-    }
-
-    /// 解码期用户词频预取：对音节图内词长 1..=MAX_WORD_SYLLABLES 的
-    /// 连续音节子编码查询用户词典，命中条目写入 user_freq_cache，
-    /// 使句中位置的词（非首词）也获得 user_bonus。
-    /// 只走既有 lookup 索引精确查询（不全表扫描），预取键数 ≤ 连续音节组合数。
-    fn prefetch_user_freqs(&mut self, graph: &SyllableGraph) {
-        let Some(user_dict) = self.user_dict_ref() else {
-            return;
-        };
-        let sub_codes = scheme_helpers::collect_sub_codes(graph);
-        // 全程只加锁一次：子编码数可达数十个，逐编码加锁会反复争用互斥量
-        let user_dict = user_dict.lock().unwrap();
-        for code in sub_codes {
-            for cand in user_dict.lookup(SchemeId::Pinyin, &code) {
-                // 已有条目保留原值（完整编码查询的优先级更高）
-                self.user_freq_cache.entry(cand.text).or_insert(cand.score);
-            }
-        }
+        self.learning.flush_bigram(&mut self.lm);
     }
 
     fn current_candidates(&mut self) -> Vec<Candidate> {
@@ -228,8 +94,8 @@ impl PinyinScheme {
             self.codec.full_code()
         );
 
-        if self.user_freq_cache.len() > 500 {
-            self.user_freq_cache.clear();
+        if self.learning.user_freq_cache.len() > 500 {
+            self.learning.user_freq_cache.clear();
         }
 
         // 版本号未变（编码未变），直接返回上一轮缓存结果
@@ -249,77 +115,21 @@ impl PinyinScheme {
         let mut acc = scheme_helpers::CandidateSet::new(&mut candidates, &mut seen_texts);
 
         let graph = self.codec.syllable_graph();
-        let mut decoded_map: FxHashMap<String, DecodeResult> = FxHashMap::default();
-        if graph.total_len() > 0 {
-            // 解码前预取用户词频：句中子编码命中的用户词也能获得 user_bonus
-            self.prefetch_user_freqs(&graph);
-            let decoder = GraphDecoder::new(&*self.dictionary)
-                .with_lm(&self.lm)
-                .with_user_freqs(&self.user_freq_cache);
-            let decode_results = decoder.decode(&graph);
-            debug!(
-                "pinyin decode_results: count={}, top5={:?}",
-                decode_results.len(),
-                decode_results
-                    .iter()
-                    .take(5)
-                    .map(|r| (&r.text, r.score, r.is_partial))
-                    .collect::<Vec<_>>()
-            );
-
-            for result in decode_results {
-                // 缓存解码产物：上屏时按选中文本反查候选来源（整句 vs 词级）
-                decoded_map.insert(result.text.clone(), result.clone());
-                let comment = if result.is_partial {
-                    Some("组合".to_string())
-                } else {
-                    Some("整句".to_string())
-                };
-                acc.push(result.text, (result.score * 100.0) as i64, comment);
-            }
-        }
-
-        let prefix_query = if !spaced_code.is_empty() {
-            &spaced_code
-        } else {
-            &full_code
-        };
-        if !prefix_query.is_empty() {
-            for cand in self.dictionary.prefix_lookup(prefix_query) {
-                acc.push_or_replace(cand.text, cand.score, Some(prefix_query.clone()));
-            }
-        }
-
-        if !abbreviated.is_empty() && abbreviated.len() >= 2 {
-            for cand in self.dictionary.prefix_lookup(&abbreviated) {
-                acc.push_or_replace(
-                    cand.text,
-                    cand.score / 2,
-                    Some(format!("简拼 {}", abbreviated)),
-                );
-            }
-        }
-
-        if let Some(ref ud) = self.user_dict_ref() {
-            let user_cands = ud.lock().unwrap().lookup(SchemeId::Pinyin, &spaced_code);
-            for cand in user_cands {
-                self.user_freq_cache.insert(cand.text.clone(), cand.score);
-                let boost = scheme_helpers::user_boost(cand.score);
-                acc.push_or_boost(cand.text, boost, Some("用户".to_string()));
-            }
-        }
+        let decoded_map = self.decode_layer(&graph, &mut acc);
+        self.prefix_layer(&full_code, &spaced_code, &abbreviated, &mut acc);
+        self.user_dict_layer(&spaced_code, &mut acc);
 
         // 当输入恰好被完整切分为音节时，优先将字数等于音节数的候选排在前面
         let syllable_count = spaced_code.split_whitespace().count();
         let is_fully_segmented =
-            !spaced_code.is_empty() && full_code == spaced_code.replace(" ", "");
+            !spaced_code.is_empty() && full_code == spaced_code.replace(' ', "");
 
         // 排序：按来源分层，用户词 > 整句精确匹配 > 组合 > 前缀匹配 > 简拼匹配
         // 输入完整切分时，字数等于音节数的候选额外优先
         sort_candidates(&mut candidates, syllable_count, is_fully_segmented);
 
         self.last_query = Some((full_code.clone(), candidates.clone()));
-        self.last_decoded = decoded_map;
+        self.learning.last_decoded = decoded_map;
         self.cached_version = self.input_version;
 
         debug!(
@@ -331,11 +141,96 @@ impl PinyinScheme {
         candidates
     }
 
+    /// 整句解码层：音节图解码产出整句/组合候选；预取用户词频后送 GraphDecoder。
+    /// 返回 text -> 解码产物，供上屏时按选中文本反查候选来源（整句 vs 词级）。
+    fn decode_layer(
+        &mut self,
+        graph: &SyllableGraph,
+        acc: &mut scheme_helpers::CandidateSet<'_>,
+    ) -> FxHashMap<String, DecodeResult> {
+        let mut decoded_map: FxHashMap<String, DecodeResult> = FxHashMap::default();
+        if graph.total_len() == 0 {
+            return decoded_map;
+        }
+        // 解码前预取用户词频：句中子编码命中的用户词也能获得 user_bonus
+        self.learning.prefetch_user_freqs(graph, SchemeId::Pinyin);
+        let decoder = GraphDecoder::new(&*self.dictionary)
+            .with_lm(&self.lm)
+            .with_user_freqs(&self.learning.user_freq_cache);
+        let decode_results = decoder.decode(graph);
+        debug!(
+            "pinyin decode_results: count={}, top5={:?}",
+            decode_results.len(),
+            decode_results
+                .iter()
+                .take(5)
+                .map(|r| (&r.text, r.score, r.is_partial))
+                .collect::<Vec<_>>()
+        );
+
+        for result in decode_results {
+            // 缓存解码产物：上屏时按选中文本反查候选来源（整句 vs 词级）
+            decoded_map.insert(result.text.clone(), result.clone());
+            let comment = if result.is_partial {
+                Some("组合".to_string())
+            } else {
+                Some("整句".to_string())
+            };
+            acc.push(result.text, (result.score * 100.0) as i64, comment);
+        }
+        decoded_map
+    }
+
+    /// 前缀匹配层：词库前缀查询（空格分隔编码优先，回退连续编码），
+    /// 简拼查询分数减半后并入。
+    fn prefix_layer(
+        &mut self,
+        full_code: &str,
+        spaced_code: &str,
+        abbreviated: &str,
+        acc: &mut scheme_helpers::CandidateSet<'_>,
+    ) {
+        let prefix_query = if !spaced_code.is_empty() {
+            spaced_code
+        } else {
+            full_code
+        };
+        if !prefix_query.is_empty() {
+            for cand in self.dictionary.prefix_lookup(prefix_query) {
+                acc.push_or_replace(cand.text, cand.score, Some(prefix_query.to_string()));
+            }
+        }
+
+        if !abbreviated.is_empty() && abbreviated.len() >= 2 {
+            for cand in self.dictionary.prefix_lookup(abbreviated) {
+                acc.push_or_replace(
+                    cand.text,
+                    cand.score / 2,
+                    Some(format!("简拼 {}", abbreviated)),
+                );
+            }
+        }
+    }
+
+    /// 用户词典层：精确查询命中写入词频缓存，并带 user_bonus 并入候选。
+    fn user_dict_layer(&mut self, spaced_code: &str, acc: &mut scheme_helpers::CandidateSet<'_>) {
+        if let Some(ud) = self.learning.user_dict_ref() {
+            let user_cands = ud.lock().unwrap().lookup(SchemeId::Pinyin, spaced_code);
+            for cand in user_cands {
+                self.learning
+                    .user_freq_cache
+                    .insert(cand.text.clone(), cand.score);
+                let boost = scheme_helpers::user_boost(cand.score);
+                acc.push_or_boost(cand.text, boost, Some("用户".to_string()));
+            }
+        }
+    }
+
     /// 提交当前编码：优先返回当前选中的候选词，否则返回编码本身。
     fn commit_current_input(&mut self) -> String {
         let candidates = self.current_candidates();
         let text = if let Some(text) =
-            scheme_helpers::pick_candidate_text(&candidates, self.selected_index)
+            scheme_helpers::pick_candidate_text(&candidates, self.compose.selected_index)
         {
             self.learn_commit(&text);
             text
@@ -351,8 +246,8 @@ impl PinyinScheme {
     fn reset_codec_state(&mut self) {
         self.codec.reset();
         self.input_version += 1;
-        self.expanded = false;
-        self.selected_index = 0;
+        self.compose.expanded = false;
+        self.compose.selected_index = 0;
     }
 }
 
@@ -366,208 +261,7 @@ impl InputScheme for PinyinScheme {
     }
 
     fn handle_key(&mut self, key: &KeyEvent, ctx: &InputContext) -> SchemeResult {
-        debug!("handle_key start: key='{}'", key.key);
-        if key.state != KeyState::Press {
-            return SchemeResult::Ignored;
-        }
-
-        // 临时英文模式优先处理
-        if let Some(result) =
-            scheme_helpers::handle_temporary_english_key(&mut self.english_buffer, key)
-        {
-            return result;
-        }
-
-        let result = match key.key.as_str() {
-            "Backspace" => {
-                if !self.codec.pop() {
-                    self.reset_codec_state();
-                    return SchemeResult::Committed {
-                        text: String::new(),
-                        temporary_english: false,
-                    };
-                }
-                self.input_version += 1;
-                let code = self.codec.full_code();
-                let candidates = self.current_candidates();
-                self.selected_index = 0;
-                SchemeResult::Composing {
-                    code,
-                    candidates,
-                    selected_index: self.selected_index,
-                    expanded: self.expanded,
-                }
-            }
-            "Escape" => {
-                // 无活动编码时透传给应用（Linux 非合成态会把 Esc 直接送引擎，
-                // 吞掉会丢失应用自身的 Esc）；有活动编码时取消输入（通知平台层
-                // 结束合成并隐藏候选窗）。Windows 侧 TSF 仅在合成中拦截 Esc，
-                // 故此分支在 Windows 必为有编码态。
-                if self.codec.full_code().is_empty() {
-                    SchemeResult::Ignored
-                } else {
-                    self.reset_codec_state();
-                    self.last_query = None;
-                    SchemeResult::Cancelled
-                }
-            }
-            "Space" => {
-                let candidates = self.current_candidates();
-                let (text, temporary_english) = if let Some(text) =
-                    scheme_helpers::pick_candidate_text(&candidates, self.selected_index)
-                {
-                    self.learn_commit(&text);
-                    (text, false)
-                } else {
-                    // 无候选时原样上屏编码：这是键盘输入的英文串（方案编码仅
-                    // 由 ASCII 字母构成），上屏后语境必为英文。与 Enter 一样
-                    // 视为临时英文结束上屏，让平台层以英文为基线锁定自动切换，
-                    // 避免紧随其后的中→英自动切换把用户拉入全英文模式。
-                    // 空编码上屏（仅尾部空格）不锁定。
-                    let code = self.codec.full_code();
-                    (format!("{} ", code), !code.is_empty())
-                };
-                self.reset_codec_state();
-                self.last_query = None;
-                SchemeResult::Committed {
-                    text,
-                    temporary_english,
-                }
-            }
-            "Enter" => {
-                // Enter 原样上屏编码：同无候选 Space，视为临时英文结束上屏，
-                // 让平台层以英文为基线锁定自动切换。空编码不锁定。
-                let code = self.codec.full_code();
-                let temporary_english = !code.is_empty();
-                self.reset_codec_state();
-                SchemeResult::Committed {
-                    text: code,
-                    temporary_english,
-                }
-            }
-            "Tab" => {
-                // 整句上屏：校验 LLM 补全仍匹配当前编码与选中项，匹配则拼入
-                let candidates = self.current_candidates();
-                let Some(base) =
-                    scheme_helpers::pick_candidate_text(&candidates, self.selected_index)
-                else {
-                    return SchemeResult::Ignored;
-                };
-                // 只学习选中候选部分（LLM 预测的补全不参与逐词学习与 Bigram 观测，
-                // 避免模型输出污染用户词典与个性化模型；须在 base 被 move 进 text 前学习）
-                self.learn_commit(&base);
-                let text = if let Some(hint) = &self.completion
-                    && hint.matches(&self.codec.full_code(), self.selected_index)
-                {
-                    format!("{}{}", base, hint.text)
-                } else {
-                    base
-                };
-                self.reset_codec_state();
-                self.last_query = None;
-                self.completion = None;
-                SchemeResult::Committed {
-                    text,
-                    temporary_english: false,
-                }
-            }
-            "ArrowLeft" | "ArrowRight" | "ArrowDown" | "ArrowUp" => {
-                let candidates = self.current_candidates();
-                if let Some(result) = scheme_helpers::handle_arrow_key(
-                    &key.key,
-                    self.codec.full_code(),
-                    candidates,
-                    &mut self.selected_index,
-                    &mut self.expanded,
-                ) {
-                    return result;
-                }
-                SchemeResult::Ignored
-            }
-            "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
-                let code = self.codec.code().to_string();
-                let candidates = self.current_candidates();
-                match scheme_helpers::handle_digit_key(
-                    &code,
-                    key,
-                    &candidates,
-                    self.selected_index,
-                    self.expanded,
-                ) {
-                    scheme_helpers::DigitKeyAction::Direct(result) => return result,
-                    scheme_helpers::DigitKeyAction::Select(index) => {
-                        self.expanded = false;
-                        return self
-                            .select_candidate(index)
-                            .unwrap_or(SchemeResult::Ignored);
-                    }
-                    scheme_helpers::DigitKeyAction::Ignore => SchemeResult::Ignored,
-                }
-            }
-            _ => {
-                if key.key.len() != 1 {
-                    return SchemeResult::Ignored;
-                }
-                let ch = key.key.chars().next().unwrap();
-                // 开始输入时，如果按住 Shift 或 CapsLock，进入临时英文模式
-                if self.codec.code().is_empty()
-                    && ch.is_ascii_alphabetic()
-                    && (key.modifiers.shift || key.modifiers.capslock)
-                {
-                    self.english_buffer = Some(ch.to_string());
-                    return SchemeResult::Composing {
-                        code: ch.to_string(),
-                        candidates: vec![],
-                        selected_index: 0,
-                        expanded: false,
-                    };
-                }
-                match self.codec.push(ch) {
-                    CodecState::Accepted | CodecState::Complete => {
-                        self.input_version += 1;
-                        let code = self.codec.full_code();
-                        let candidates = self.current_candidates();
-                        self.selected_index = 0;
-                        self.expanded = false;
-                        SchemeResult::Composing {
-                            code,
-                            candidates,
-                            selected_index: self.selected_index,
-                            expanded: self.expanded,
-                        }
-                    }
-                    CodecState::Rejected => {
-                        let Some(cn) =
-                            scheme_helpers::convert_to_cn_punct(ch, &mut self.quote_pair, ctx)
-                        else {
-                            return SchemeResult::Ignored;
-                        };
-                        let committed = if self.codec.full_code().is_empty() {
-                            String::new()
-                        } else {
-                            self.commit_current_input()
-                        };
-                        let text = if committed.is_empty() {
-                            cn.to_string()
-                        } else {
-                            format!("{}{}", committed, cn)
-                        };
-                        SchemeResult::Committed {
-                            text,
-                            temporary_english: false,
-                        }
-                    }
-                }
-            }
-        };
-
-        debug!(
-            "handle_key end: key='{}', code='{}'",
-            key.key,
-            self.codec.full_code()
-        );
-
-        result
+        scheme_helpers::dispatch_key(self, key, ctx)
     }
 
     fn select_candidate(&mut self, index: usize) -> Option<SchemeResult> {
@@ -586,14 +280,14 @@ impl InputScheme for PinyinScheme {
     }
 
     fn update_completion(&mut self, completion: Option<CompletionHint>) {
-        self.completion = completion;
+        self.compose.completion = completion;
     }
 
     /// 方案被切走 / 引擎退出前立即落盘：绕过防抖写个人 Bigram，
     /// 并刷写用户词典，避免防抖窗口内的学习成果丢失
     fn flush_pending(&mut self) {
         self.flush_bigram();
-        if let Some(user_dict) = self.user_dict_ref() {
+        if let Some(user_dict) = self.learning.user_dict_ref() {
             user_dict.lock().unwrap().flush();
         }
     }
@@ -602,19 +296,71 @@ impl InputScheme for PinyinScheme {
         self.codec.reset();
         self.input_version += 1;
         self.last_query = None; // 清除缓存
-        self.last_decoded.clear();
-        self.expanded = false;
-        self.selected_index = 0;
-        self.completion = None;
-        self.english_buffer = None;
-        self.quote_pair.reset();
+        self.learning.clear_decoded();
+        self.compose.reset();
+    }
+}
+
+impl scheme_helpers::SchemeKeyCore for PinyinScheme {
+    fn compose(&self) -> &ComposeState {
+        &self.compose
+    }
+
+    fn compose_mut(&mut self) -> &mut ComposeState {
+        &mut self.compose
+    }
+
+    fn codec_mut(&mut self) -> &mut dyn Codec {
+        &mut self.codec
+    }
+
+    fn composing_code(&self) -> String {
+        // 拼音的展示/回退上屏编码是转换后的全拼
+        self.codec.full_code()
+    }
+
+    fn on_codec_changed(&mut self) {
+        self.input_version += 1;
+    }
+
+    fn reset_input(&mut self) {
+        self.reset_codec_state();
+    }
+
+    fn clear_query_cache(&mut self) {
+        self.last_query = None;
+    }
+
+    fn candidates_now(&mut self) -> Vec<Candidate> {
+        self.current_candidates()
+    }
+
+    fn choose_candidate(&mut self, index: usize) -> Option<SchemeResult> {
+        InputScheme::select_candidate(self, index)
+    }
+
+    fn commit_current(&mut self) -> String {
+        self.commit_current_input()
+    }
+
+    fn learn_text(&mut self, text: &str) {
+        self.learn_commit(text)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RawEntry;
     use black_hole_shared::{InputContext, KeyEvent, KeyState, Modifiers};
+    use std::env;
+    use std::path::Path;
+
+    /// 每次调用生成唯一且隔离的临时 Bigram 路径，
+    /// 避免并行测试共用文件导致计数互相污染
+    fn isolated_bigram_path() -> PathBuf {
+        scheme_helpers::test_bigram_path("pinyin")
+    }
 
     fn key_event(key: &str) -> KeyEvent {
         KeyEvent {
@@ -717,7 +463,7 @@ mod tests {
     fn test_raw_code_commit_flags_as_temporary_english() {
         // 空词典：任何编码都无候选
         let dict = build_dict(&[]);
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 无候选 Space：原样上屏编码，视为临时英文性质上屏
@@ -847,7 +593,7 @@ mod tests {
     #[test]
     fn test_pinyin_scheme_spaced_code_lookup() {
         let dict = build_dict_with_spaced_code();
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 输入 "zhongwen"
@@ -870,7 +616,7 @@ mod tests {
     #[test]
     fn test_pinyin_scheme_single_syllable() {
         let dict = build_dict_with_spaced_code();
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         let result = scheme.handle_key(&key_event("a"), &ctx);
@@ -884,7 +630,7 @@ mod tests {
     #[test]
     fn test_first_char_shows_candidates() {
         let dict = build_dict_with_spaced_code();
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 输入第一个字符 "z"，应能匹配到 "zhong" 前缀的候选 "中"
@@ -908,7 +654,7 @@ mod tests {
     #[test]
     fn test_pinyin_scheme_multi_syllable() {
         let dict = build_dict_with_spaced_code();
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 输入 "abafu"
@@ -938,7 +684,7 @@ mod tests {
             ("zhu ang", " Zhuang", 70),
         ]);
 
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 输入 "zhuang"
@@ -961,7 +707,7 @@ mod tests {
         // 添加简拼匹配的词条
         let dict = build_dict(&[("zw", "中文", 50), ("zhong wen", "中文", 100)]);
 
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 输入 "zhongwen" 会生成简拼 "zw"
@@ -1000,7 +746,7 @@ mod tests {
     #[test]
     fn test_sentence_building_two_syllables() {
         let dict = build_dict_for_sentence_tests();
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 输入 "zhongguo"
@@ -1029,7 +775,7 @@ mod tests {
     #[test]
     fn test_sentence_building_four_syllables() {
         let dict = build_dict_for_sentence_tests();
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 输入 "zhongguorenmin"
@@ -1054,7 +800,7 @@ mod tests {
     #[test]
     fn test_sentence_building_four_syllables_direct() {
         let dict = build_dict_for_sentence_tests();
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
 
         // 直接通过 codec 输入完整拼音
         for ch in "zhongguorenmin".chars() {
@@ -1080,7 +826,7 @@ mod tests {
             ("zhong wen", "中文", 90),
         ]);
 
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 输入 "zhong"
@@ -1118,7 +864,7 @@ mod tests {
             ("zhong", "种", 20),
         ]);
 
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 输入 "zhong"
@@ -1154,7 +900,7 @@ mod tests {
         }
 
         let dict = Arc::new(RimeDict::from_rime_dict_cached(dict_path, env::temp_dir()).unwrap());
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 输入 "zhong"
@@ -1192,7 +938,7 @@ mod tests {
             ("zhong guo ren", "中国人", 200),
         ]);
 
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 输入 "zhongguo"
@@ -1231,7 +977,7 @@ mod tests {
             ("a ba fu qin", "阿爸父亲", 250),
         ]);
 
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 输入 "abafu"
@@ -1260,7 +1006,7 @@ mod tests {
     #[test]
     fn test_tab_commits_with_completion() {
         let dict = build_dict(&[("zhong guo", "中国", 100), ("ren min", "人民", 100)]);
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 输入 "zhongguo"，首选应为 "中国"
@@ -1300,7 +1046,7 @@ mod tests {
     #[test]
     fn test_tab_falls_back_without_completion() {
         let dict = build_dict(&[("zhong guo", "中国", 100)]);
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         for ch in ["z", "h", "o", "n", "g", "g", "u", "o"] {
@@ -1321,7 +1067,7 @@ mod tests {
     #[test]
     fn test_tab_ignores_stale_completion() {
         let dict = build_dict(&[("zhong guo", "中国", 100)]);
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         for ch in ["z", "h", "o", "n", "g", "g", "u", "o"] {
@@ -1349,7 +1095,7 @@ mod tests {
     #[test]
     fn test_tab_no_candidates_ignored() {
         let dict = build_dict(&[("zhong guo", "中国", 100)]);
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 未输入任何编码时按 Tab 应 Ignored（不吞掉应用的 Tab 焦点切换）
@@ -1362,7 +1108,7 @@ mod tests {
     #[test]
     fn test_reset_clears_completion() {
         let dict = build_dict(&[("zhong guo", "中国", 100)]);
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         for ch in ["z", "h", "o", "n", "g", "g", "u", "o"] {
@@ -1401,7 +1147,8 @@ mod tests {
             ("ren min", "人民", 110),
         ]);
         let user_dict = Arc::new(Mutex::new(UserDictionary::open_in_memory()));
-        let mut scheme = PinyinScheme::with_dictionary(dict).with_user_dict(user_dict.clone());
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path())
+            .with_user_dict(user_dict.clone());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 输入 zhongguoren，找到多词路径（中国+人）并选中上屏
@@ -1447,7 +1194,8 @@ mod tests {
             ("ren min", "人民", 110),
         ]);
         let user_dict = Arc::new(Mutex::new(UserDictionary::open_in_memory()));
-        let mut scheme = PinyinScheme::with_dictionary(dict).with_user_dict(user_dict.clone());
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path())
+            .with_user_dict(user_dict.clone());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 先整句上屏一次，学到 (zhong guo, 中国)
@@ -1469,9 +1217,9 @@ mod tests {
         }
         let _ = scheme.current_candidates();
         assert!(
-            scheme.user_freq_cache.contains_key("中国"),
+            scheme.learning.user_freq_cache.contains_key("中国"),
             "预取应把已学词 中国 写入 user_freq_cache，实际: {:?}",
-            scheme.user_freq_cache
+            scheme.learning.user_freq_cache
         );
     }
 
@@ -1480,7 +1228,7 @@ mod tests {
     #[test]
     fn test_prefetch_no_user_dict_keeps_cache_empty() {
         let dict = build_dict(&[("zhong guo", "中国", 120)]);
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         for ch in ["z", "h", "o", "n", "g", "g", "u", "o"] {
@@ -1488,9 +1236,9 @@ mod tests {
         }
         let _ = scheme.current_candidates();
         assert!(
-            scheme.user_freq_cache.is_empty(),
+            scheme.learning.user_freq_cache.is_empty(),
             "无用户词典时预取不应写入任何条目，实际: {:?}",
-            scheme.user_freq_cache
+            scheme.learning.user_freq_cache
         );
     }
 
@@ -1503,7 +1251,8 @@ mod tests {
             ("ren min", "人民", 110),
         ]);
         let user_dict = Arc::new(Mutex::new(UserDictionary::open_in_memory()));
-        let mut scheme = PinyinScheme::with_dictionary(dict).with_user_dict(user_dict.clone());
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path())
+            .with_user_dict(user_dict.clone());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 先整句上屏一次，学到 (zhong guo, 中国)
@@ -1537,8 +1286,8 @@ mod tests {
         // 词库只有 "zhong guo" -> 中国，"ren" 无任何词条（占位段 ren）
         let dict = build_dict(&[("zhong guo", "中国", 120)]);
         let user_dict = Arc::new(Mutex::new(UserDictionary::open_in_memory()));
-        let mut scheme =
-            PinyinScheme::with_dictionary(dict.clone()).with_user_dict(user_dict.clone());
+        let mut scheme = PinyinScheme::with_dictionary(dict.clone(), isolated_bigram_path())
+            .with_user_dict(user_dict.clone());
         let ctx = InputContext::caret(0, 0, 20);
 
         for ch in ["z", "h", "o", "n", "g", "g", "u", "o", "r", "e", "n"] {
@@ -1580,7 +1329,8 @@ mod tests {
     fn test_tab_commit_skips_llm_completion() {
         let dict = build_dict(&[("zhong guo", "中国", 100), ("ren min", "人民", 100)]);
         let user_dict = Arc::new(Mutex::new(UserDictionary::open_in_memory()));
-        let mut scheme = PinyinScheme::with_dictionary(dict).with_user_dict(user_dict.clone());
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path())
+            .with_user_dict(user_dict.clone());
         let ctx = InputContext::caret(0, 0, 20);
 
         for ch in ["z", "h", "o", "n", "g", "g", "u", "o"] {
@@ -1610,7 +1360,7 @@ mod tests {
     #[test]
     fn test_cross_sentence_bigram_observed() {
         let dict = build_dict(&[("zhong guo", "中国", 100), ("ren min", "人民", 100)]);
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 第一轮：上屏 "中国"（末词）
@@ -1638,7 +1388,7 @@ mod tests {
     #[test]
     fn test_escape_keeps_cross_sentence_context() {
         let dict = build_dict(&[("zhong guo", "中国", 100), ("ren min", "人民", 100)]);
-        let mut scheme = PinyinScheme::with_dictionary(dict);
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
         // 第一轮：上屏 "中国"
@@ -1675,7 +1425,7 @@ mod tests {
         let bigram_path = std::env::temp_dir().join("bh_test_bigram_double/user_bigram.txt");
         // 精确比分断言：先清掉上次运行落盘的残留计数
         let _ = std::fs::remove_file(&bigram_path);
-        let mut scheme = PinyinScheme::with_dictionary_and_bigram(dict.clone(), bigram_path);
+        let mut scheme = PinyinScheme::with_dictionary(dict.clone(), bigram_path);
         let ctx = InputContext::caret(0, 0, 20);
 
         // 点选 "中国"（数字/Space 提交词级候选 → times=2）
@@ -1717,8 +1467,7 @@ mod tests {
         let bigram_path = std::env::temp_dir().join("bh_test_bigram_restart/user_bigram.txt");
         let _ = std::fs::remove_file(&bigram_path);
         {
-            let mut scheme =
-                PinyinScheme::with_dictionary_and_bigram(dict.clone(), bigram_path.clone());
+            let mut scheme = PinyinScheme::with_dictionary(dict.clone(), bigram_path.clone());
             for ch in ["z", "h", "o", "n", "g", "g", "u", "o"] {
                 let _ = scheme.handle_key(&key_event(ch), &ctx);
             }
@@ -1733,7 +1482,7 @@ mod tests {
         }
 
         // 新实例（模拟重启）：加载落盘数据后跨句转移评分应仍生效
-        let restarted = PinyinScheme::with_dictionary_and_bigram(dict, bigram_path);
+        let restarted = PinyinScheme::with_dictionary(dict, bigram_path);
         assert!(restarted.lm.has_user_data(), "重启后应从磁盘恢复个人数据");
         let reference = LanguageModel::new();
         assert!(
@@ -1751,8 +1500,7 @@ mod tests {
         let _ = std::fs::remove_file(&bigram_path);
         let ctx = InputContext::caret(0, 0, 20);
 
-        let mut scheme =
-            PinyinScheme::with_dictionary_and_bigram(dict.clone(), bigram_path.clone());
+        let mut scheme = PinyinScheme::with_dictionary(dict.clone(), bigram_path.clone());
         // 第一次上屏：防抖计时为空，写入 (<s> → 中国)
         for ch in ["z", "h", "o", "n", "g", "g", "u", "o"] {
             let _ = scheme.handle_key(&key_event(ch), &ctx);

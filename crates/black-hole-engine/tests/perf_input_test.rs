@@ -19,7 +19,9 @@ fn key_event(key: &str) -> KeyEvent {
 }
 
 fn builtin_scheme() -> PinyinScheme {
-    PinyinScheme::with_dictionary(Arc::new(RimeDict::from_builtin()))
+    // 隔离的临时 Bigram 路径：perf 测试不读写真实用户数据
+    let bigram_path = std::env::temp_dir().join("bh_perf_input_pinyin/user_bigram.txt");
+    PinyinScheme::with_dictionary(Arc::new(RimeDict::from_builtin()), bigram_path)
 }
 
 #[test]

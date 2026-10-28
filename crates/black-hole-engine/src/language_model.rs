@@ -274,17 +274,6 @@ impl LanguageModel {
         Self::from_text_scores(total, text_scores)
     }
 
-    /// 加载预计算的 Bigram 概率对（仅测试用）
-    #[cfg(test)]
-    pub fn load_bigram_pairs(&mut self, pairs: &[(String, String, f64)]) {
-        for (prev, curr, log_prob) in pairs {
-            self.bigram
-                .entry(prev.clone())
-                .or_default()
-                .insert(curr.clone(), *log_prob);
-        }
-    }
-
     /// 获取词语的 Unigram log 概率
     pub fn score_unigram(&self, word: &str) -> f64 {
         self.unigram
@@ -330,8 +319,7 @@ impl LanguageModel {
         self.user.observe(prev, curr, times);
     }
 
-    /// 个人 Bigram 是否有数据（仅测试用）
-    #[cfg(test)]
+    /// 个人 Bigram 是否有数据（诊断与测试断言用）
     pub fn has_user_data(&self) -> bool {
         !self.user.is_empty()
     }
@@ -356,6 +344,17 @@ impl LanguageModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 测试种子：向模型灌入 Bigram 观测（测试模块可直接访问私有字段，
+    /// 无须在生产 API 上保留 cfg(test) 入口）
+    fn load_bigram_pairs(lm: &mut LanguageModel, pairs: &[(String, String, f64)]) {
+        for (prev, curr, log_prob) in pairs {
+            lm.bigram
+                .entry(prev.clone())
+                .or_default()
+                .insert(curr.clone(), *log_prob);
+        }
+    }
 
     fn cand(text: &str, score: i64) -> Candidate {
         Candidate {
@@ -392,7 +391,7 @@ mod tests {
     #[test]
     fn test_bigram_transition() {
         let mut lm = LanguageModel::new();
-        lm.load_bigram_pairs(&[("中国".to_string(), "人".to_string(), -0.5)]);
+        load_bigram_pairs(&mut lm, &[("中国".to_string(), "人".to_string(), -0.5)]);
 
         // 有 bigram 时
         let score_with_bi = lm.score_transition("中国", "人", 1);
@@ -421,11 +420,14 @@ mod tests {
     #[test]
     fn test_user_bigram_no_data_keeps_base_score() {
         let mut lm = LanguageModel::new();
-        lm.load_bigram_pairs(&[("中国".to_string(), "人".to_string(), -0.5)]);
+        load_bigram_pairs(&mut lm, &[("中国".to_string(), "人".to_string(), -0.5)]);
         let with_user = lm.score_transition("中国", "人", 1);
 
         let mut reference = LanguageModel::new();
-        reference.load_bigram_pairs(&[("中国".to_string(), "人".to_string(), -0.5)]);
+        load_bigram_pairs(
+            &mut reference,
+            &[("中国".to_string(), "人".to_string(), -0.5)],
+        );
         let base = reference.score_transition("中国", "人", 1);
 
         assert_eq!(with_user, base, "无个人数据时评分应与旧实现逐位一致");
@@ -435,10 +437,13 @@ mod tests {
     #[test]
     fn test_user_bigram_blend_boosts_observed() {
         let mut lm = LanguageModel::new();
-        lm.load_bigram_pairs(&[
-            ("天气".to_string(), "晴".to_string(), -1.0),
-            ("天气".to_string(), "冷".to_string(), -1.0),
-        ]);
+        load_bigram_pairs(
+            &mut lm,
+            &[
+                ("天气".to_string(), "晴".to_string(), -1.0),
+                ("天气".to_string(), "冷".to_string(), -1.0),
+            ],
+        );
         let base_qing = lm.score_transition("天气", "晴", 1);
         let base_leng = lm.score_transition("天气", "冷", 1);
         assert_eq!(base_qing, base_leng, "静态评分相同时应持平");
@@ -457,10 +462,13 @@ mod tests {
     #[test]
     fn test_user_bigram_single_observe_cannot_flip_static() {
         let mut lm = LanguageModel::new();
-        lm.load_bigram_pairs(&[
-            ("天气".to_string(), "晴".to_string(), -0.1),
-            ("天气".to_string(), "冷".to_string(), -4.0),
-        ]);
+        load_bigram_pairs(
+            &mut lm,
+            &[
+                ("天气".to_string(), "晴".to_string(), -0.1),
+                ("天气".to_string(), "冷".to_string(), -4.0),
+            ],
+        );
         let base_leng = lm.score_transition("天气", "冷", 1);
         let base_qing = lm.score_transition("天气", "晴", 1);
 
@@ -486,7 +494,7 @@ mod tests {
     #[test]
     fn test_user_bigram_converges_to_confidence_cap() {
         let mut lm = LanguageModel::new();
-        lm.load_bigram_pairs(&[("天气".to_string(), "晴".to_string(), -0.1)]);
+        load_bigram_pairs(&mut lm, &[("天气".to_string(), "晴".to_string(), -0.1)]);
         for _ in 0..100 {
             lm.observe_user_transition(Some("天气"), "晴", 10);
         }

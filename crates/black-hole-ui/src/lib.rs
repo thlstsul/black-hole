@@ -232,8 +232,9 @@ fn wgpu_configuration() -> WgpuConfiguration {
             // 瞬态失败（高负载获取超时 / 窗口被遮挡最小化）：跳帧即可，
             // 逐次 warn 会以每帧一条的频率刷爆长期保留的文件日志，稀释
             // 真正的 Lost/Outdated 线索（2026-10-27 评审 P3）
-            CurrentSurfaceTexture::Timeout => SurfaceErrorAction::SkipFrame,
-            CurrentSurfaceTexture::Occluded => SurfaceErrorAction::SkipFrame,
+            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => {
+                SurfaceErrorAction::SkipFrame
+            }
             other => {
                 warn!(?other, "wgpu surface acquire failed, skipping frame");
                 SurfaceErrorAction::SkipFrame

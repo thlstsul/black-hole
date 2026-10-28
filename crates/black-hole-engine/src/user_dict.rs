@@ -8,13 +8,9 @@ use black_hole_shared::{Candidate, SchemeId};
 use dirs::data_dir;
 use rime_dict::UserDb;
 use std::collections::HashMap;
-#[cfg(test)]
-use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::process;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::warn;
@@ -85,8 +81,8 @@ impl UserDictionary {
         Ok(dict)
     }
 
-    /// 创建内存用户词典（用于测试，不读写磁盘）
-    #[cfg(test)]
+    /// 创建内存用户词典：不读写磁盘。
+    /// 测试用隔离实例；不落盘的场景（如离线工具）也可使用。
     pub fn open_in_memory() -> Self {
         Self {
             pinyin: UserDb::new(),
@@ -202,6 +198,8 @@ impl UserDictionary {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
+    use std::process;
 
     #[test]
     fn test_user_dict() {

@@ -7,6 +7,7 @@ use super::mode_indicator::{
     render_badge_content, sync_window_commands,
 };
 use super::*;
+use black_hole_shared::InputContext;
 use eframe::egui::InnerResponse;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -627,66 +628,8 @@ fn spawn_command_thread(
                         cmd = ?mem::discriminant(&cmd),
                         "channel thread recv"
                     );
-                    // apply 前复查：recv 在途 ≤200ms 内事件循环可能已结束，
-                    // 此时命令只能丢弃，不能 apply 到废弃的旧 AppState
-                    if !running.load(Ordering::SeqCst) {
-                        // Exit 是一次性命令：丢弃即永久丢失用户退出请求。
-                        // 退出语义不依赖旧 AppState 的 apply 路径，直接从共享
-                        // 状态转达给监管循环，避免 UI 进程被无限重启（评审 P3）
-                        if matches!(&cmd, UiCommand::Exit) {
-                            warn!("event loop ended while Exit in flight, forwarding exit request");
-                            if let Ok(mut s) = state.lock() {
-                                s.should_exit = true;
-                                s.exiting.store(true, Ordering::SeqCst);
-                            }
-                        } else {
-                            warn!(cmd = ?mem::discriminant(&cmd), "event loop ended while command in flight, dropping");
-                        }
+                    if !apply_received_command(cmd, &ctx, &state, &settings, &running) {
                         break;
-                    }
-                    if let UiCommand::ShowCandidates {
-                        code,
-                        candidates,
-                        selected_index,
-                        context,
-                        ..
-                    } = &cmd
-                    {
-                        info!(
-                            code_len = code.len(),
-                            candidates = candidates.len(),
-                            selected = selected_index,
-                            caret_x = context.caret_x,
-                            caret_y = context.caret_y,
-                            "show candidates reached UI"
-                        );
-                    }
-                    let settings_cmd = matches!(
-                        &cmd,
-                        UiCommand::SetTheme(_)
-                            | UiCommand::SetCandidateWindowSettings(_)
-                            | UiCommand::SetCommitSentenceKey(_)
-                    );
-                    // 单次加锁：apply_ui_command 全程持锁，该路径是每条命令
-                    // 的必经热路径（锁可能被渲染线程整帧持有）
-                    let should_repaint = {
-                        let mut s = state.lock().unwrap();
-                        apply_ui_command(&mut s, cmd)
-                    };
-                    // 设置类命令同步到监管快照：事件循环重启后据此重建
-                    // AppState，运行期配置不回退（评审 P3）
-                    if settings_cmd {
-                        let mut rt = settings.lock().unwrap();
-                        let s = state.lock().unwrap();
-                        rt.theme = s.theme;
-                        rt.cw.font_size = s.font_size;
-                        rt.cw.max_candidates = s.max_candidates;
-                        rt.commit_sentence = s.commit_sentence.clone();
-                    }
-                    // 单窗口（候选/徽标同窗）：request_repaint() 直接作用于它，
-                    // 无需旧实现（独立徽标 viewport）的定向重绘
-                    if should_repaint {
-                        ctx.request_repaint();
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
@@ -702,6 +645,79 @@ fn spawn_command_thread(
             }
         }
     });
+}
+
+/// 处理一条已接收的 UI 命令。返回 `false` 表示事件循环已结束、
+/// 命令线程应退出（命令已按语义处置或丢弃）。
+fn apply_received_command(
+    cmd: UiCommand,
+    ctx: &Context,
+    state: &Arc<Mutex<AppState>>,
+    settings: &Arc<Mutex<RuntimeSettings>>,
+    running: &Arc<AtomicBool>,
+) -> bool {
+    // apply 前复查：recv 在途 ≤200ms 内事件循环可能已结束，
+    // 此时命令只能丢弃，不能 apply 到废弃的旧 AppState
+    if !running.load(Ordering::SeqCst) {
+        // Exit 是一次性命令：丢弃即永久丢失用户退出请求。
+        // 退出语义不依赖旧 AppState 的 apply 路径，直接从共享
+        // 状态转达给监管循环，避免 UI 进程被无限重启（评审 P3）
+        if matches!(&cmd, UiCommand::Exit) {
+            warn!("event loop ended while Exit in flight, forwarding exit request");
+            if let Ok(mut s) = state.lock() {
+                s.should_exit = true;
+                s.exiting.store(true, Ordering::SeqCst);
+            }
+        } else {
+            warn!(cmd = ?mem::discriminant(&cmd), "event loop ended while command in flight, dropping");
+        }
+        return false;
+    }
+    if let UiCommand::ShowCandidates {
+        code,
+        candidates,
+        selected_index,
+        context,
+        ..
+    } = &cmd
+    {
+        info!(
+            code_len = code.len(),
+            candidates = candidates.len(),
+            selected = selected_index,
+            caret_x = context.caret_x,
+            caret_y = context.caret_y,
+            "show candidates reached UI"
+        );
+    }
+    let settings_cmd = matches!(
+        &cmd,
+        UiCommand::SetTheme(_)
+            | UiCommand::SetCandidateWindowSettings(_)
+            | UiCommand::SetCommitSentenceKey(_)
+    );
+    // 单次加锁：apply_ui_command 全程持锁，该路径是每条命令
+    // 的必经热路径（锁可能被渲染线程整帧持有）
+    let should_repaint = {
+        let mut s = state.lock().unwrap();
+        apply_ui_command(&mut s, cmd)
+    };
+    // 设置类命令同步到监管快照：事件循环重启后据此重建
+    // AppState，运行期配置不回退（评审 P3）
+    if settings_cmd {
+        let mut rt = settings.lock().unwrap();
+        let s = state.lock().unwrap();
+        rt.theme = s.theme;
+        rt.cw.font_size = s.font_size;
+        rt.cw.max_candidates = s.max_candidates;
+        rt.commit_sentence = s.commit_sentence.clone();
+    }
+    // 单窗口（候选/徽标同窗）：request_repaint() 直接作用于它，
+    // 无需旧实现（独立徽标 viewport）的定向重绘
+    if should_repaint {
+        ctx.request_repaint();
+    }
+    true
 }
 
 /// 第一行：选中词 + LLM 整句补全 ghost text。
@@ -899,7 +915,7 @@ fn render_candidate_cell(
     font_size: u32,
     colors: &theme::Palette,
 ) -> InnerResponse<()> {
-    let (tc, _lc, bg) = item_colors(is_selected, colors);
+    let (tc, lc, bg) = item_colors(is_selected, colors);
     {
         let number_row_height = ui
             .ctx()
@@ -910,7 +926,7 @@ fn render_candidate_cell(
         ui.add_sized(
             [20.0, number_row_height],
             Label::new(if show_label {
-                RichText::new(format!("{}.", col + 1)).size(14.0).color(_lc)
+                RichText::new(format!("{}.", col + 1)).size(14.0).color(lc)
             } else {
                 // 非选中行：仅占位，不显示数字
                 RichText::new("").size(14.0)
@@ -1019,6 +1035,70 @@ fn hide_indicator(s: &mut AppState) -> bool {
     was_visible
 }
 
+/// 应用 ShowCandidates：首次展示时固定位置，之后保留完整候选列表
+/// 与真实选中索引（渲染时按 max_candidates 取显示窗口，避免截断导致
+/// UI 高亮与引擎实际提交的候选不一致）。
+fn apply_show_candidates(
+    s: &mut AppState,
+    code: String,
+    candidates: Vec<Candidate>,
+    selected_index: usize,
+    context: InputContext,
+    expanded: bool,
+) {
+    // 只在首次展示时固定位置，避免后续更新候选列表时闪动
+    if !s.visible {
+        s.caret_x = context.caret_x;
+        s.caret_y = context.caret_y;
+        s.caret_h = context.caret_h;
+    }
+    s.visible = true;
+    s.code = code;
+    s.candidates = candidates;
+    s.selected_index = selected_index.min(s.candidates.len().saturating_sub(1));
+    s.expanded = expanded;
+    // 开始输入：隐藏中英模式徽标（切换时再现）
+    hide_indicator(s);
+}
+
+/// 应用 ShowModeIndicator：更新光标位置与字样并显示徽标。
+/// 字样随 Show 命令自带（english 字段）：Show 的重绘必然呈现命令声明的
+/// 模式，不依赖先行的 SetInputMode 命令到达顺序。None = 旧版发送方
+/// （TSF DLL 滚动升级窗口，不含该字段）：维持现有字样，由旧版仍会发送的
+/// SetInputMode 驱动字样，Show 仅负责显隐。
+fn apply_show_mode_indicator(
+    s: &mut AppState,
+    context: Option<InputContext>,
+    invalidate_caret: bool,
+    english: Option<bool>,
+) {
+    match context {
+        Some(ctx) => {
+            s.indicator.caret_x = ctx.caret_x;
+            s.indicator.caret_y = ctx.caret_y;
+            s.indicator.caret_h = ctx.caret_h;
+            s.indicator.has_caret = true;
+        }
+        // 本次没取到光标位置：作废与否取决于焦点会话是否变更。
+        // - 焦点已切到别的窗口（invalidate_caret=true）：旧坐标对本窗口
+        //   无效，作废并屏外停放（见 mode_indicator），待新位置上报后
+        //   立即就位，避免在旧窗口的位置闪现；
+        // - 同一会话内重显（切换中英，invalidate_caret=false）：沿用已
+        //   记录的位置。此处若一律作废，Chromium 等无系统 caret 的应用
+        //   在切换中英时徽标会屏外停放且再无唤醒机会——模式切换不产生
+        //   文本变化，等不到后续 TF_LC_CHANGE 上报位置
+        None => {
+            if invalidate_caret {
+                s.indicator.has_caret = false;
+            }
+        }
+    }
+    if let Some(english) = english {
+        s.indicator.english = english;
+    }
+    s.indicator.visible = true;
+}
+
 /// 应用一条 UI 命令到共享状态，返回是否需要重绘。
 /// 命令仅在窗口可见（或刚显示/退出）时触发重绘，避免隐藏时频繁刷新。
 fn apply_ui_command(s: &mut AppState, cmd: UiCommand) -> bool {
@@ -1031,22 +1111,7 @@ fn apply_ui_command(s: &mut AppState, cmd: UiCommand) -> bool {
             context,
             expanded,
         } => {
-            // 只在首次展示时固定位置，避免后续更新候选列表时闪动
-            if !s.visible {
-                s.caret_x = context.caret_x;
-                s.caret_y = context.caret_y;
-                s.caret_h = context.caret_h;
-            }
-            s.visible = true;
-            s.code = code;
-            // 保留引擎的完整候选列表与真实选中索引；渲染时按
-            // max_candidates 仅显示一个包含选中项的窗口，避免截断
-            // 导致 UI 高亮与引擎实际提交的候选不一致。
-            s.candidates = candidates;
-            s.selected_index = selected_index.min(s.candidates.len().saturating_sub(1));
-            s.expanded = expanded;
-            // 开始输入：隐藏中英模式徽标（切换时再现）
-            hide_indicator(s);
+            apply_show_candidates(s, code, candidates, selected_index, context, expanded);
             should_repaint = true;
         }
         UiCommand::SetCandidateWindowSettings(cw) => {
@@ -1096,36 +1161,7 @@ fn apply_ui_command(s: &mut AppState, cmd: UiCommand) -> bool {
             invalidate_caret,
             english,
         } => {
-            match context {
-                Some(ctx) => {
-                    s.indicator.caret_x = ctx.caret_x;
-                    s.indicator.caret_y = ctx.caret_y;
-                    s.indicator.caret_h = ctx.caret_h;
-                    s.indicator.has_caret = true;
-                }
-                // 本次没取到光标位置：作废与否取决于焦点会话是否变更。
-                // - 焦点已切到别的窗口（invalidate_caret=true）：旧坐标对本窗口
-                //   无效，作废并屏外停放（见 mode_indicator），待新位置上报后
-                //   立即就位，避免在旧窗口的位置闪现；
-                // - 同一会话内重显（切换中英，invalidate_caret=false）：沿用已
-                //   记录的位置。此处若一律作废，Chromium 等无系统 caret 的应用
-                //   在切换中英时徽标会屏外停放且再无唤醒机会——模式切换不产生
-                //   文本变化，等不到后续 TF_LC_CHANGE 上报位置
-                None => {
-                    if invalidate_caret {
-                        s.indicator.has_caret = false;
-                    }
-                }
-            }
-            // 字样随 Show 命令自带（english 字段）：Show 的重绘必然呈现
-            // 命令声明的模式，不依赖先行的 SetInputMode 命令到达顺序。
-            // None = 旧版发送方（TSF DLL 滚动升级窗口，不含该字段）：
-            // 维持现有字样，由旧版仍会发送的 SetInputMode 驱动字样，
-            // Show 仅负责显隐。
-            if let Some(english) = english {
-                s.indicator.english = english;
-            }
-            s.indicator.visible = true;
+            apply_show_mode_indicator(s, context, invalidate_caret, english);
             // 强制下一帧重新下发一次窗口命令：Show 是新焦点会话的起点，
             // 此前的下发状态（可能停放在屏外）对它无效
             s.sent = WindowSent::Unknown;

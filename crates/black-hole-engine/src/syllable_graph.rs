@@ -28,8 +28,7 @@ impl SyllableGraph {
         // 计算输入总长度（所有切分路径拼接后长度应相同）
         let total_len = segmentations
             .first()
-            .map(|seg| seg.iter().map(|s| s.len()).sum())
-            .unwrap_or(0);
+            .map_or(0, |seg| seg.iter().map(String::len).sum());
 
         let mut edges: Vec<Vec<(usize, String)>> = vec![Vec::new(); total_len + 1];
         let mut seen: FxHashSet<(usize, usize)> = FxHashSet::default();
@@ -56,7 +55,7 @@ impl SyllableGraph {
 
     /// 获取从指定字节位置出发的所有边
     pub fn edges_from(&self, pos: usize) -> &[(usize, String)] {
-        self.edges.get(pos).map(|v| v.as_slice()).unwrap_or(&[])
+        self.edges.get(pos).map_or(&[], Vec::as_slice)
     }
 
     /// 输入字符串的总字节长度

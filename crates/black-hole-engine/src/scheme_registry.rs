@@ -24,10 +24,12 @@ impl SchemeRegistry {
     /// 根据方案 ID 创建方案实例
     pub fn create_scheme(&self, id: SchemeId) -> Box<dyn InputScheme> {
         let dict = self.load_dictionary();
+        // 个人 Bigram 与用户词典同目录（两方案共用同一文件，共享学习成果）
+        let bigram_path = default_user_dict_dir().join("user_bigram.txt");
         match id {
             SchemeId::Pinyin => {
                 let mut scheme = if let Some(dict) = dict {
-                    PinyinScheme::with_dictionary(dict)
+                    PinyinScheme::with_dictionary(dict, bigram_path.clone())
                 } else {
                     PinyinScheme::new()
                 };
@@ -38,7 +40,7 @@ impl SchemeRegistry {
             }
             SchemeId::Shuangpin => {
                 let mut scheme = if let Some(dict) = dict {
-                    ShuangpinScheme::with_dictionary(Box::new(dict))
+                    ShuangpinScheme::with_dictionary(Box::new(dict), bigram_path)
                 } else {
                     ShuangpinScheme::new()
                 };

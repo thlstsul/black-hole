@@ -120,7 +120,7 @@ impl SettingsPanelApp {
                         self.show_feedback(msg, true);
                     }
                     Err(e) => {
-                        self.show_feedback(format!("更新开机自启动失败: {}", e), false);
+                        self.show_feedback(format!("更新开机自启动失败: {e}"), false);
                     }
                 }
             }
@@ -137,10 +137,7 @@ impl SettingsPanelApp {
             match set_auto_start(false) {
                 Ok(()) => self.show_feedback("已恢复默认设置", true),
                 Err(e) => {
-                    self.show_feedback(
-                        format!("已恢复默认设置，但关闭开机自启动失败: {}", e),
-                        false,
-                    );
+                    self.show_feedback(format!("已恢复默认设置，但关闭开机自启动失败: {e}"), false);
                 }
             }
         } else {

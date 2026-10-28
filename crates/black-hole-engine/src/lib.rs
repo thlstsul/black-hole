@@ -12,6 +12,7 @@ pub mod shuangpin;
 pub mod shuangpin_scheme;
 pub mod syllable_graph;
 pub mod user_dict;
+mod user_learning;
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -52,7 +53,11 @@ pub trait InputScheme: Send {
 /// 编解码器：将原始按键序列转换为方案内部编码
 pub trait Codec: Send {
     fn push(&mut self, ch: char) -> CodecState;
+    fn pop(&mut self) -> bool;
     fn code(&self) -> &str;
+    /// 组合态展示 / 回退上屏使用的完整编码
+    /// （拼音 = 转换后全拼，双拼 = 原始按键串）
+    fn full_code(&self) -> String;
     fn reset(&mut self);
 }
 

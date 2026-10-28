@@ -9,7 +9,7 @@
 // 候选窗与设置面板共用同一套调色板，使两个窗口在切换主题时观感一致。
 // ---------------------------------------------------------------------------
 
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use black_hole_platform::system_uses_dark_mode;
@@ -71,9 +71,7 @@ static SYSTEM_DARK: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 /// 带 TTL 缓存的 [`system_uses_dark_mode`]。
 fn system_dark() -> bool {
     const TTL: Duration = Duration::from_secs(1);
-    let mut cache = SYSTEM_DARK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cache = SYSTEM_DARK.lock().unwrap_or_else(PoisonError::into_inner);
     match *cache {
         // 缓存仍然新鲜
         Some((updated_at, dark)) if updated_at.elapsed() < TTL => dark,

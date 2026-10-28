@@ -57,7 +57,11 @@ fn type_keys(scheme: &mut ShuangpinScheme, input: &str) -> Vec<Duration> {
 fn report(input: &str, label: &str, per_key: &[Duration]) {
     let total: Duration = per_key.iter().sum();
     let avg = total.as_secs_f64() * 1000.0 / per_key.len() as f64;
-    let max = per_key.iter().map(|d| d.as_secs_f64()).fold(0.0, f64::max) * 1000.0;
+    let max = per_key
+        .iter()
+        .map(Duration::as_secs_f64)
+        .fold(0.0, f64::max)
+        * 1000.0;
     println!(
         "[{}] '{}' 总耗时 {:.1}ms  平均 {:.2}ms/键  最大 {:.2}ms",
         label,
@@ -70,7 +74,8 @@ fn report(input: &str, label: &str, per_key: &[Duration]) {
 
 #[test]
 fn bench_shuangpin_long_input() {
-    let mut scheme = ShuangpinScheme::with_dictionary(Box::new(real_dict()));
+    let bigram_path = std::env::temp_dir().join("bh_perf_long_sp/user_bigram.txt");
+    let mut scheme = ShuangpinScheme::with_dictionary(Box::new(real_dict()), bigram_path);
 
     // 同一句话不断延长：中华人民共和国 = vshx rf mb gs he go
     let base = "vshxrfmbgshego"; // 14 键 / 7 音节

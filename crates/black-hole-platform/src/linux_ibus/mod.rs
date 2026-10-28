@@ -229,35 +229,13 @@ impl IbusEngine {
     /// 处理按键事件
     /// 返回 true 表示按键被消费，false 表示转发给应用
     async fn process_key_event(&self, keyval: u32, _keycode: u32, state: u32) -> bool {
-        const RELEASE_MASK: u32 = 1 << 30;
         const CONTROL_MASK: u32 = 1 << 2;
         // XK_Control_L / XK_Control_R
         const CONTROL_L: u32 = 0xFFE3;
         const CONTROL_R: u32 = 0xFFE4;
 
-        // Ctrl 键：按下标记候选，松开切换中英文模式；不消费按键本身。
         if keyval == CONTROL_L || keyval == CONTROL_R {
-            let toggled = {
-                let mut mode = locked(&self.mode_switch);
-                if state & RELEASE_MASK != 0 {
-                    mode.ctrl_released()
-                } else {
-                    mode.ctrl_pressed();
-                    None
-                }
-            };
-            if let Some(english) = toggled {
-                info!(
-                    "Input mode toggled: {}",
-                    if english { "英文" } else { "中文" }
-                );
-                // 用户手动切换：以即时采样的当前语境建议为锁定基线，
-                // 同语境的自动建议不再撤销本次选择
-                let suggestion = self.current_context_suggestion();
-                locked(&self.auto_mode).lock_manual(suggestion);
-                self.apply_mode_change(english, UiCommand::SetInputMode(english))
-                    .await;
-            }
+            self.handle_ctrl_key(state).await;
             return false;
         }
 
@@ -303,6 +281,39 @@ impl IbusEngine {
             Err(_) => return false,
         };
 
+        self.apply_engine_result(result).await
+    }
+
+    /// Ctrl 键：按下标记候选，松开切换中英文模式；不消费按键本身。
+    async fn handle_ctrl_key(&self, state: u32) {
+        const RELEASE_MASK: u32 = 1 << 30;
+
+        let toggled = {
+            let mut mode = locked(&self.mode_switch);
+            if state & RELEASE_MASK != 0 {
+                mode.ctrl_released()
+            } else {
+                mode.ctrl_pressed();
+                None
+            }
+        };
+        if let Some(english) = toggled {
+            info!(
+                "Input mode toggled: {}",
+                if english { "英文" } else { "中文" }
+            );
+            // 用户手动切换：以即时采样的当前语境建议为锁定基线，
+            // 同语境的自动建议不再撤销本次选择
+            let suggestion = self.current_context_suggestion();
+            locked(&self.auto_mode).lock_manual(suggestion);
+            self.apply_mode_change(english, UiCommand::SetInputMode(english))
+                .await;
+        }
+    }
+
+    /// 将引擎返回的处理结果应用到 IBus 侧（上屏/候选/取消）。
+    /// 返回 true 表示按键被消费，false 表示转发给应用。
+    async fn apply_engine_result(&self, result: SchemeResult) -> bool {
         match result {
             SchemeResult::Committed {
                 text,

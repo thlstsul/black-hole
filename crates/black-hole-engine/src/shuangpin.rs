@@ -8,7 +8,7 @@ use crate::{Codec, CodecState, SyllableGraph};
 /// - 韵母：a→a, b→in, c→ao, d→ai, e→e, f→en, g→eng, h→ang, i→i,
 ///   j→an, k→uai, l→uang/iang, m→ian, n→iao, o→o/uo, p→ie, q→iu,
 ///   r→uan, s→ong/iong, t→ue, u→u, v→ui/ü, w→ei, x→ia/ua, y→un,
-///   z→ou, ;→ing
+///   z→ou（现代小鹤键位 ing 由 k 键承担，无 ';' 键位）
 /// - 零声母：以韵母首字母为零声母（a/e/o）。单字母韵母重复（aa/oo/ee），
 ///   双字母韵母保持全拼方式（ai/ei/ao/ou/an/en/er），
 ///   三字母韵母为首字母加韵母所在键（ah→ang, eg→eng, os→ong）。
@@ -41,7 +41,7 @@ impl ShuangpinCodec {
     /// 返回转换后的全拼编码（已解析音节 + pending 声母前缀）
     pub fn full_code(&self) -> String {
         let mut result =
-            String::with_capacity(self.syllables.iter().map(|s| s.len()).sum::<usize>() + 3);
+            String::with_capacity(self.syllables.iter().map(String::len).sum::<usize>() + 3);
         for s in &self.syllables {
             result.push_str(s);
         }
@@ -101,7 +101,7 @@ impl ShuangpinCodec {
     }
 
     fn is_valid_key(&self, ch: char) -> bool {
-        ch.is_ascii_alphabetic() || ch == ';'
+        ch.is_ascii_alphabetic()
     }
 }
 
@@ -127,8 +127,17 @@ impl Codec for ShuangpinCodec {
         CodecState::Accepted
     }
 
+    fn pop(&mut self) -> bool {
+        Self::pop(self)
+    }
+
     fn code(&self) -> &str {
         &self.full_input
+    }
+
+    fn full_code(&self) -> String {
+        // 双拼的展示/回退上屏编码是原始按键串（用户所见即所输）
+        self.full_input.clone()
     }
 
     fn reset(&mut self) {
@@ -217,7 +226,7 @@ fn decode_consonant_pair(initial: &str, second: char) -> Option<String> {
         'i' => "i",
         'j' => "an",
         'k' => match initial {
-            "zh" | "ch" | "sh" | "g" | "k" | "h" | "w" => "uai",
+            "zh" | "ch" | "sh" | "g" | "k" | "h" => "uai",
             _ => "ing",
         },
         'l' => match initial {
@@ -227,7 +236,7 @@ fn decode_consonant_pair(initial: &str, second: char) -> Option<String> {
         'm' => "ian",
         'n' => "iao",
         'o' => match initial {
-            "b" | "p" | "m" | "f" | "w" => "o",
+            "b" | "p" | "m" | "f" | "w" | "y" => "o",
             _ => "uo",
         },
         'p' => "ie",
@@ -250,7 +259,6 @@ fn decode_consonant_pair(initial: &str, second: char) -> Option<String> {
         },
         'y' => "un",
         'z' => "ou",
-        ';' => "ing",
         _ => return None,
     };
 
@@ -358,15 +366,6 @@ mod tests {
     }
 
     #[test]
-    fn test_shuangpin_ing() {
-        let mut codec = ShuangpinCodec::new();
-        for ch in "d;".chars() {
-            codec.push(ch);
-        }
-        assert_eq!(codec.syllables(), &["ding"]);
-    }
-
-    #[test]
     fn test_shuangpin_spaced_code() {
         let mut codec = ShuangpinCodec::new();
         for ch in "vsgo".chars() {
@@ -426,6 +425,59 @@ mod tests {
             codec.push(ch);
         }
         assert_eq!(codec.syllables(), &["wo"]);
+    }
+
+    #[test]
+    fn test_shuangpin_yo() {
+        // y + o 应解析为 yo（哟），不是 yuo
+        let mut codec = ShuangpinCodec::new();
+        for ch in "yo".chars() {
+            codec.push(ch);
+        }
+        assert_eq!(codec.syllables(), &["yo"]);
+        assert_eq!(codec.full_code(), "yo");
+    }
+
+    #[test]
+    fn test_shuangpin_zero_initial_y_w_rows() {
+        // 以 y/w 开头的音节：输入为 flypy 两键码（声母键 + 韵母键），
+        // 解码为全拼表面拼写（与 flypy schema 一致）
+        let cases: &[(&str, &str)] = &[
+            ("ya", "ya"),
+            ("yc", "yao"),
+            ("yj", "yan"),
+            ("yh", "yang"),
+            ("ye", "ye"),
+            ("yi", "yi"),
+            ("yb", "yin"),
+            ("yk", "ying"),
+            ("yz", "you"),
+            ("ys", "yong"),
+            ("yu", "yu"),
+            ("yt", "yue"),
+            ("yr", "yuan"),
+            ("yy", "yun"),
+            ("wa", "wa"),
+            ("wo", "wo"),
+            ("wu", "wu"),
+            ("wd", "wai"),
+            ("ww", "wei"),
+            ("wj", "wan"),
+            ("wh", "wang"),
+            ("wf", "wen"),
+            ("wg", "weng"),
+        ];
+        for (input, expected) in cases {
+            let mut codec = ShuangpinCodec::new();
+            for ch in input.chars() {
+                codec.push(ch);
+            }
+            assert_eq!(
+                codec.full_code(),
+                *expected,
+                "输入 {input} 应解码为 {expected}"
+            );
+        }
     }
 
     #[test]
