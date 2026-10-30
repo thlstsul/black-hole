@@ -155,6 +155,7 @@ impl App {
             engine_rx,
             platform_tx,
             ui_tx.clone(),
+            ui_render_tx.clone(),
             completion_tx,
             Arc::clone(&completion_generation),
         );
@@ -243,6 +244,7 @@ impl App {
         engine_rx: mpsc::Receiver<EngineCommand>,
         platform_tx: mpsc::Sender<SchemeResult>,
         ui_tx: mpsc::Sender<UiCommand>,
+        ui_render_tx: mpsc::Sender<UiCommand>,
         completion_tx: mpsc::Sender<CompletionRequest>,
         completion_generation: Arc<AtomicU64>,
     ) -> thread::JoinHandle<()> {
@@ -252,6 +254,7 @@ impl App {
                 engine_rx,
                 platform_tx,
                 ui_tx,
+                ui_render_tx,
                 completion_tx,
                 completion_generation,
             );
@@ -542,6 +545,7 @@ impl App {
         engine_rx: mpsc::Receiver<EngineCommand>,
         platform_tx: mpsc::Sender<SchemeResult>,
         ui_tx: mpsc::Sender<UiCommand>,
+        ui_render_tx: mpsc::Sender<UiCommand>,
         completion_tx: mpsc::Sender<CompletionRequest>,
         completion_generation: Arc<AtomicU64>,
     ) {
@@ -560,6 +564,7 @@ impl App {
                     &mut ctx,
                     cmd,
                     &ui_tx,
+                    &ui_render_tx,
                     &completion_tx,
                     &completion_generation,
                 );
@@ -853,6 +858,7 @@ impl App {
         ctx: &mut InputContext,
         cmd: EngineCommand,
         ui_tx: &mpsc::Sender<UiCommand>,
+        ui_render_tx: &mpsc::Sender<UiCommand>,
         completion_tx: &mpsc::Sender<CompletionRequest>,
         completion_generation: &Arc<AtomicU64>,
     ) -> Option<SchemeResult> {
@@ -879,7 +885,7 @@ impl App {
                 let mut engine = engine.lock().unwrap();
                 let result = engine.process(&cmd, ctx);
                 Self::handle_commit_result(&result, ui_tx, completion_generation);
-                maybe_request_completion(&result, ctx, completion_tx);
+                maybe_request_completion(&result, ctx, completion_tx, ui_render_tx);
                 Some(result)
             }
         }
@@ -987,6 +993,7 @@ fn maybe_request_completion(
     result: &SchemeResult,
     ctx: &InputContext,
     completion_tx: &mpsc::Sender<CompletionRequest>,
+    ui_render_tx: &mpsc::Sender<UiCommand>,
 ) {
     if let SchemeResult::Composing {
         code,
@@ -1002,6 +1009,14 @@ fn maybe_request_completion(
             selected_text: selected.text.clone(),
             preceding_text: ctx.preceding_text.clone(),
             following_text: ctx.following_text.clone(),
+        });
+        // 同步告知候选窗"补全在途"，结果到达前显示等待动画；
+        // 到达（含失败/超时的 None）由 Completion 命令清除。
+        // 注意必须直发 ui_render_tx，与 Completion 结果同通道保证 FIFO 全序：
+        // 经 ui_tx 中转会与 worker 直发的 Completion 产生跨通道乱序风险
+        let _ = ui_render_tx.send(UiCommand::CompletionPending {
+            code: code.clone(),
+            selected_index: *selected_index,
         });
     }
 }

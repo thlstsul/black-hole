@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 const SCROLL_AREA_MAX_HEIGHT: f32 = 200.0;
 
+/// 等待动画：三个点的呼吸周期（秒）
+const COMPLETION_PENDING_PERIOD_SECS: f32 = 1.2;
+
 pub(crate) struct AppState {
     visible: bool,
     code: String,
@@ -38,6 +41,10 @@ pub(crate) struct AppState {
     /// 补全对应的选中候选索引，与当前 selected_index 比对：
     /// 导航到其它选项时旧补全自动失效，新选中项由新请求的补全接管
     completion_index: usize,
+    /// 补全请求已投递、结果未到达：首行显示等待动画；
+    /// 到达（含失败/超时 None）即清除。Some(起点) 即在途，
+    /// 起点同时作为呼吸动画相位基准，逐帧递进
+    completion_pending_at: Option<Instant>,
     /// "整句上屏"实际绑定的按键名（daemon 同步，默认 Tab），首行提示用
     commit_sentence: String,
     /// 中英模式徽标状态：聚焦显示、输入隐藏、切换再现（见 mode_indicator）
@@ -69,6 +76,7 @@ impl Default for AppState {
             completion: None,
             completion_code: String::new(),
             completion_index: 0,
+            completion_pending_at: None,
             commit_sentence: "Tab".to_string(),
             indicator: IndicatorState::default(),
             sent: WindowSent::default(),
@@ -793,10 +801,18 @@ fn render_selected_block(
 /// LLM 补全：仅当与当前编码及当前选中项一致时展示，避免异步错位；
 /// 始终以普通灰色显示（不在高亮块内）。
 fn render_completion(ui: &mut Ui, state: &AppState, selected_font: f32, colors: &theme::Palette) {
-    if state.completion_code != state.code
-        || state.completion_index != state.selected_index
-        || state.completion.is_none()
+    if state.completion_code != state.code || state.completion_index != state.selected_index {
+        return;
+    }
+    // 补全在途（请求已投递、结果未到达）：渲染三个相位错开的呼吸点；
+    // 动画持续期间按 30fps 请求重绘驱动下一帧
+    if let Some(pending_at) = state.completion_pending_at
+        && state.completion.is_none()
     {
+        render_pending_dots(ui, pending_at, selected_font, colors);
+        return;
+    }
+    if state.completion.is_none() {
         return;
     }
     let completion = state.completion.as_deref().unwrap_or_default();
@@ -818,6 +834,52 @@ fn render_completion(ui: &mut Ui, state: &AppState, selected_font: f32, colors: 
         )
         .selectable(false),
     );
+}
+
+/// 补全在途的呼吸点动画：渲染三个相位错开的呼吸点；
+/// 动画持续期间按 30fps 请求重绘驱动下一帧
+fn render_pending_dots(
+    ui: &mut Ui,
+    pending_at: std::time::Instant,
+    selected_font: f32,
+    colors: &theme::Palette,
+) {
+    // 相位取"请求投递至今"的流逝时间：Instant::elapsed 亚秒精度完整。
+    // 勿用系统纪元秒：~1.79e9 转 f32 后精度仅 ~128s，小数部分全损，
+    // 相位每 ~2 分钟才变一次，动画看似冻结（●○● 静止缺陷）
+    let phase = pending_at.elapsed().as_secs_f32() % COMPLETION_PENDING_PERIOD_SECS;
+    // 三个点按相位连续调节透明度与半径，平滑呼吸（●/○ 二值切换会顿挫）
+    let alphas: [f32; 3] = std::array::from_fn(|i| {
+        let t = ((phase + i as f32 * COMPLETION_PENDING_PERIOD_SECS / 3.0)
+            % COMPLETION_PENDING_PERIOD_SECS)
+            / COMPLETION_PENDING_PERIOD_SECS;
+        // 半个正弦周期：0→1→0 的平滑呼吸
+        (t * std::f32::consts::PI).sin()
+    });
+    let base = colors.base_content.gamma_multiply(0.75);
+    let dot_r = selected_font * 0.14;
+    let step = dot_r * 3.0;
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(step * 3.0, dot_r * 2.5),
+        eframe::egui::Sense::hover(),
+    );
+    let cy = rect.center().y;
+    for (i, a) in alphas.iter().enumerate() {
+        // 透明度与半径随相位连续变化：最暗 50%、最小 80%，呼吸谷点仍清晰
+        let color = Color32::from_rgba_unmultiplied(
+            base.r(),
+            base.g(),
+            base.b(),
+            (base.a() as f32 * (0.5 + 0.5 * a)) as u8,
+        );
+        ui.painter().circle_filled(
+            Pos2::new(rect.left() + step * (i as f32 + 0.5), cy),
+            dot_r * (0.8 + 0.2 * a),
+            color,
+        );
+    }
+    ui.ctx()
+        .request_repaint_after(Duration::from_millis(1000 / 30));
 }
 
 /// 候选项网格：展开状态渲染可滚动的多行不规则网格，折叠状态仅渲染
@@ -1053,6 +1115,12 @@ fn apply_show_candidates(
         s.caret_h = context.caret_h;
     }
     s.visible = true;
+    // 导航到新目标即作废过期的在途请求：守护进程对失效请求不再回
+    // Completion，残留的 pending 若与旧目标匹配，会在绕回原 code+index
+    // 时复活呼吸动画并自持 30fps 重绘（评审 P2 修复）
+    if s.completion_code != code || s.completion_index != selected_index {
+        s.completion_pending_at = None;
+    }
     s.code = code;
     s.candidates = candidates;
     s.selected_index = selected_index.min(s.candidates.len().saturating_sub(1));
@@ -1191,6 +1259,18 @@ fn apply_ui_command(s: &mut AppState, cmd: UiCommand) -> bool {
             // 在屏幕上（窗口内容不随命令自动刷新）
             should_repaint = s.indicator.visible;
         }
+        UiCommand::CompletionPending {
+            code,
+            selected_index,
+        } => {
+            // 记录在途请求目标（复用 code/index 字段供渲染比对），同时
+            // 清空旧补全，避免上一条的 ghost text 与动画同帧并存
+            s.completion_code = code;
+            s.completion_index = selected_index;
+            s.completion = None;
+            s.completion_pending_at = Some(Instant::now());
+            should_repaint = true;
+        }
         UiCommand::Completion {
             code,
             selected_index,
@@ -1199,6 +1279,7 @@ fn apply_ui_command(s: &mut AppState, cmd: UiCommand) -> bool {
             s.completion_code = code;
             s.completion_index = selected_index;
             s.completion = text;
+            s.completion_pending_at = None;
             should_repaint = true;
         }
         UiCommand::SetTheme(theme) => {
@@ -1220,6 +1301,7 @@ fn apply_ui_command(s: &mut AppState, cmd: UiCommand) -> bool {
 fn clear_completion(s: &mut AppState) {
     s.completion = None;
     s.completion_code.clear();
+    s.completion_pending_at = None;
 }
 
 #[cfg(test)]

@@ -44,6 +44,12 @@ pub enum UiCommand {
         selected_index: usize,
         text: Option<String>,
     },
+    /// LLM 补全请求已投递、结果未到达 → 候选窗显示等待动画；
+    /// 参数语义与 `Completion` 相同，到达后（含 None）由其清除
+    CompletionPending {
+        code: String,
+        selected_index: usize,
+    },
     UpdateStatus(String),
     ShowSettings,
     SetAutoStart(bool),
