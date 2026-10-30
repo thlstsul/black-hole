@@ -386,20 +386,21 @@ fn item_font_size(font_size: u32) -> f32 {
 
 /// 计算当前应渲染的候选下标窗口 [start, end)：
 /// - 展开状态：返回完整列表，由 ScrollArea 负责滚动，避免候选被截断
-/// - 折叠状态：最多 max_candidates 项，且始终包含引擎的选中索引，
-///   保证 UI 高亮与引擎实际选择一致。
+/// - 折叠状态：首选词 + 最多 max_candidates 个候选（不含首选），且始终
+///   包含引擎的选中索引，保证 UI 高亮与引擎实际选择一致，
+///   也与展开态的候选数量口径统一。
 fn display_window(state: &AppState) -> (usize, usize) {
     let len = state.candidates.len();
     if state.expanded {
         return (0, len);
     }
-    let max = state.max_candidates.max(1);
-    if len <= max {
+    let window = state.max_candidates.max(1) + 1; // 首选词 + max_candidates 个
+    if len <= window {
         return (0, len);
     }
     // 折叠状态：选中索引超出首屏窗口时，窗口跟随滚动以包含选中项
-    let end = (state.selected_index + 1).max(max).min(len);
-    let start = end - max;
+    let end = (state.selected_index + 1).max(window).min(len);
+    let start = end - window;
     (start, end)
 }
 
@@ -1098,8 +1099,8 @@ fn hide_indicator(s: &mut AppState) -> bool {
 }
 
 /// 应用 ShowCandidates：首次展示时固定位置，之后保留完整候选列表
-/// 与真实选中索引（渲染时按 max_candidates 取显示窗口，避免截断导致
-/// UI 高亮与引擎实际提交的候选不一致）。
+/// 与真实选中索引（折叠渲染时按 首选词 + max_candidates 取显示窗口，
+/// 避免截断导致 UI 高亮与引擎实际提交的候选不一致）。
 fn apply_show_candidates(
     s: &mut AppState,
     code: String,
