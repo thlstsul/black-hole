@@ -1,6 +1,8 @@
-// ---------------------------------------------------------------------------
-// 跨平台候选窗口: eframe + egui
-// ---------------------------------------------------------------------------
+//! 候选窗（eframe + egui 单窗口三形态：候选列表 / 中英徽标 / 隐藏）。
+//!
+//! 事件循环由监管循环包裹，panic 或异常退出后按指数退避重启；命令线程与渲染
+//! 线程经 `AppState` 共享，锁的持有范围与命令丢弃语义都以"事件循环可能随时
+//! 死掉重启"为前提设计。
 
 use super::mode_indicator::{
     BADGE_HEIGHT, BADGE_WIDTH, IndicatorState, MonitorRects, WindowMode, WindowSent,
@@ -140,10 +142,8 @@ impl ImeUiApp {
         let Some((cx, cy)) = watch_center else {
             return;
         };
-        // 本帧下发了位置/尺寸/显隐命令时，窗口实际几何尚未随命令生效
-        // （OuterPosition 由 winit 在本帧结束后异步应用）：此时用目标坐标
-        // 做 WindowFromPoint 探测命中的是窗口旧位置（多为停放处或其它进程
-        // 窗口），会误判 DWM 幽灵态，故跳过本帧抽检（2026-10-27 评审 P2）
+        // 命令生效前窗口仍在旧几何处，按目标坐标探测会误判幽灵态
+        // （OuterPosition 异步应用，详见 ui() 中 geometry_pending 的说明）
         if geometry_pending {
             return;
         }
@@ -209,8 +209,8 @@ impl App for ImeUiApp {
 
         // 本帧的目标形态与窗口命令：单窗口三形态（候选/徽标/隐藏，互斥，
         // 候选优先），由 sync_window_commands 纯函数计算并按 WindowSent 去重。
-        // 锁窗口只覆盖状态读取与 sync 计算；夹取/估算（winit 查询）都在
-        // 锁内与旧实现一致（命令线程取同一把锁，短暂阻塞可接受）。
+        // 锁只覆盖状态读取与 sync 计算（含夹取所需的 winit 显示器查询）；
+        // 命令线程取同一把锁，短暂阻塞可接受。
         let (mode, new_sent, pending_cmds) = {
             let mut state = self.state.lock().unwrap();
 
@@ -247,7 +247,7 @@ impl App for ImeUiApp {
         // 本帧下发了位置/尺寸/显隐命令时，窗口实际几何尚未随命令生效
         // （OuterPosition 由 winit 在本帧结束后异步应用）：此时用目标坐标
         // 做 WindowFromPoint 探测命中的是窗口旧位置（多为停放处或其它进程
-        // 窗口），会误判 DWM 幽灵态，故跳过本帧抽检（2026-10-27 评审 P2）
+        // 窗口），会误判 DWM 幽灵态，故跳过本帧抽检
         let geometry_pending = !pending_cmds.is_empty();
         for cmd in pending_cmds {
             ctx.send_viewport_cmd(cmd);
@@ -274,7 +274,7 @@ impl App for ImeUiApp {
         }
 
         // 可见形态下 1Hz 心跳重绘：命令去重后空闲期不再产生帧，看门狗
-        // 只在输入驱动的帧内运行会漏检幽灵态（2026-10-27 评审 P3）
+        // 只在输入驱动的帧内运行会漏检幽灵态
         ctx.request_repaint_after(Duration::from_secs(1));
 
         if mode == WindowMode::Badge {
@@ -404,6 +404,11 @@ fn display_window(state: &AppState) -> (usize, usize) {
     (start, end)
 }
 
+/// 估算当前形态的窗口逻辑尺寸，供视口命令与内容区 `set_min_size` 共用。
+///
+/// 高度按展开/折叠分别累计行高：折叠态只算首行 + 一行候选，展开态按实际
+/// 排布行数累计并受 `SCROLL_AREA_MAX_HEIGHT` 与 320px 上限约束，避免被隐藏
+/// 的候选把窗口撑高。
 fn estimate_window_size(state: &AppState) -> (f32, f32) {
     let frame_padding = 20.0; // 外层 Frame inner_margin 10 * 2
     let row_spacing = 12.0; // 行间距
@@ -444,7 +449,6 @@ fn estimate_window_size(state: &AppState) -> (f32, f32) {
         let second_row_height = if win.len() <= 1 {
             0.0
         } else {
-            // 候选项行高：字号 + 上下余量
             item_font_size(state.font_size) + 16.0
         };
         (first_row_height + second_row_height + row_spacing + frame_padding).max(64.0)
@@ -455,14 +459,18 @@ fn estimate_window_size(state: &AppState) -> (f32, f32) {
 
 /// 运行期设置快照（监管循环层级持有）：命令线程随设置类命令同步更新，
 /// 事件循环重启后据此重建 AppState，运行期配置（主题/字号/候选数/上屏键）
-/// 不回退到进程启动值（2026-10-27 评审 P3）
+/// 不回退到进程启动值
 struct RuntimeSettings {
     theme: Theme,
     cw: CandidateWindowSettings,
     commit_sentence: String,
 }
 
-/// 启动候选窗口事件循环（阻塞当前线程）
+/// 启动候选窗口事件循环（阻塞当前线程）。
+///
+/// 本函数内的监管循环假定每一轮事件循环都可能因 panic、device lost 或静默
+/// 失效而结束：命令接收端与运行期设置放在循环外共享，重启后新事件循环从
+/// 同一队列继续消费，停机期间到达的命令不丢，配置也不回退到进程启动值。
 pub fn run_candidate_window(
     ui_rx: Receiver<UiCommand>,
     initial_theme: Theme,
@@ -477,7 +485,7 @@ pub fn run_candidate_window(
         commit_sentence: "Tab".to_string(),
     }));
     // 连续快速失败计数：区分偶发故障与确定性失败，后者无限重启只会
-    // 空转刷日志；本轮正常运行超 60s 视为成功清零（2026-10-27 评审 P3）
+    // 空转刷日志；本轮正常运行超 60s 视为成功清零
     const MAX_CONSECUTIVE_FAILURES: u32 = 5;
     let mut consecutive_failures: u32 = 0;
     let mut started_at = Instant::now();
@@ -529,6 +537,8 @@ pub fn run_candidate_window(
     }
 }
 
+/// 单轮事件循环：按监管快照重建 `AppState`、起命令线程、跑 eframe 直到窗口
+/// 关闭或异常返回。异常不在此处理，交由外层监管循环决定是否重启。
 fn run_candidate_window_inner(
     ui_rx: Arc<Mutex<Receiver<UiCommand>>>,
     settings: Arc<Mutex<RuntimeSettings>>,
@@ -625,7 +635,7 @@ fn spawn_command_thread(
                 // 已废弃的旧 AppState（request_repaint 落在死 Context 上），
                 // 新轮次收不到；命令流密集（连续打字）时更会因收不到超时
                 // 分支而永不退出。running==false 时立即退出，队列完整留给
-                // 新线程（2026-10-27 评审 P1）
+                // 新线程
                 if !running.load(Ordering::SeqCst) {
                     break;
                 }
@@ -670,7 +680,7 @@ fn apply_received_command(
     if !running.load(Ordering::SeqCst) {
         // Exit 是一次性命令：丢弃即永久丢失用户退出请求。
         // 退出语义不依赖旧 AppState 的 apply 路径，直接从共享
-        // 状态转达给监管循环，避免 UI 进程被无限重启（评审 P3）
+        // 状态转达给监管循环，避免 UI 进程被无限重启
         if matches!(&cmd, UiCommand::Exit) {
             warn!("event loop ended while Exit in flight, forwarding exit request");
             if let Ok(mut s) = state.lock() {
@@ -712,7 +722,7 @@ fn apply_received_command(
         apply_ui_command(&mut s, cmd)
     };
     // 设置类命令同步到监管快照：事件循环重启后据此重建
-    // AppState，运行期配置不回退（评审 P3）
+    // AppState，运行期配置不回退
     if settings_cmd {
         let mut rt = settings.lock().unwrap();
         let s = state.lock().unwrap();
@@ -1118,7 +1128,7 @@ fn apply_show_candidates(
     s.visible = true;
     // 导航到新目标即作废过期的在途请求：守护进程对失效请求不再回
     // Completion，残留的 pending 若与旧目标匹配，会在绕回原 code+index
-    // 时复活呼吸动画并自持 30fps 重绘（评审 P2 修复）
+    // 时复活呼吸动画并自持 30fps 重绘
     if s.completion_code != code || s.completion_index != selected_index {
         s.completion_pending_at = None;
     }
@@ -1221,7 +1231,7 @@ fn apply_ui_command(s: &mut AppState, cmd: UiCommand) -> bool {
             // hide_indicator 返回值）。去重后的渲染循环不再自持续（旧实现
             // 显示分支每帧重发命令、每条命令自我触发重绘，恰好掩盖了这里
             // 不重绘的问题）——隐藏必须显式请求一帧，否则停放命令永远无法
-            // 下发，窗口冻结在最后的候选画面（2026-10-27 空格上屏缺陷）
+            // 下发，窗口冻结在最后的候选画面
             should_repaint |= hide_indicator(s);
             clear_completion(s);
         }
@@ -1254,7 +1264,7 @@ fn apply_ui_command(s: &mut AppState, cmd: UiCommand) -> bool {
             // 仅同步徽标字样，不改显隐：重显由切换实例自身的
             // ShowModeIndicator（携带自己必然持有的焦点光标位置）驱动。
             // 跨进程模式同步不带光标信息，若在此基于可能过期的 has_caret
-            // 重显，徽标会在旧窗口的过期光标位置闪现/停留（评审 P2 修复）
+            // 重显，徽标会在旧窗口的过期光标位置闪现/停留
             s.indicator.english = english;
             // 徽标当前可见时字样变化必须重绘，否则旧"中/英"字样一直停留
             // 在屏幕上（窗口内容不随命令自动刷新）
@@ -1310,7 +1320,6 @@ mod tests {
     use super::*;
     use black_hole_shared::InputContext;
 
-    /// 构造仅含定位信息的上下文
     fn ctx_at(x: i32, y: i32) -> InputContext {
         InputContext::caret(x, y, 20)
     }
@@ -1690,7 +1699,7 @@ mod tests {
         // 去重后的渲染循环不再自持续（旧实现显示分支每帧重发命令、每条
         // 命令自我触发重绘，恰好掩盖了隐藏不重绘的问题）：窗口处于任一
         // 可见形态时，上屏/收起必须请求重绘，否则停放命令永远无法下发，
-        // 窗口冻结在最后的候选画面（2026-10-27 空格上屏缺陷）
+        // 窗口冻结在最后的候选画面
         let mut s = AppState::default();
         apply_ui_command(&mut s, show_candidates());
         let repainted = apply_ui_command(&mut s, UiCommand::CommitText("你好".into()));

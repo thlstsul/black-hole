@@ -1,3 +1,9 @@
+//! 音节图到候选整句的动态规划（维特比）解码器。
+//!
+//! 词图按音节位置分槽、以词典词条为边，每槽只保留 beam 内的最优状态，
+//! 回溯指针重建整句而非逐边克隆文本；无完整覆盖时依次回退混合拼接与
+//! 最长前缀，保证任何输入都能产出可上屏的部分结果。
+
 use crate::{Dictionary, LanguageModel, SyllableGraph};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -66,6 +72,9 @@ pub struct ScoringConfig {
     pub user_freq_factor: f64,
 }
 
+/// 默认系数按「多字词优先、整句完整覆盖优先」校准：覆盖奖励（80）
+/// 远高于单词偏好（每音节 15），使整词路径压过单字拼接；混合拼接惩罚
+/// 与未覆盖惩罚按音节累加，避免残缺路径仅凭高频词胜出。
 impl Default for ScoringConfig {
     fn default() -> Self {
         Self {
@@ -173,7 +182,10 @@ pub struct GraphDecoder<'a> {
     dict: &'a dyn Dictionary,
     lm: Option<&'a LanguageModel>,
     user_freqs: Option<&'a FxHashMap<String, i64>>,
+    /// 每槽保留的最优状态数：小 beam 抑制词图状态组合爆炸，默认 10
+    /// 足以覆盖同音词歧义，又不至于让候选整句列表膨胀。
     beam_width: usize,
+    /// 词边最大音节数，与解码前的用户词频预取共用 [`MAX_WORD_SYLLABLES`]
     max_word_syllables: usize,
     config: ScoringConfig,
 }
@@ -200,7 +212,10 @@ impl<'a> GraphDecoder<'a> {
         self
     }
 
-    /// 对音节图执行维特比解码，返回候选整句列表
+    /// 对音节图执行维特比解码，返回候选整句列表。
+    ///
+    /// 回退链（完整覆盖 → 混合拼接 → 最长前缀）优先保留首选词；
+    /// 部分覆盖结果以 [`DecodeResult::is_partial`] 标记。
     pub fn decode(&self, graph: &SyllableGraph) -> Vec<DecodeResult> {
         let word_edges = self.build_word_edges(graph);
         let n = graph.total_len();
@@ -222,7 +237,7 @@ impl<'a> GraphDecoder<'a> {
         results
     }
 
-    /// 执行维特比 DP 解码，返回每个音节位置的最优路径集合。
+    /// 执行维特比 DP 解码，返回每个音节位置的 beam 状态集合（每槽最多 `beam_width` 条）。
     fn run_viterbi_decode(&self, word_edges: &[Vec<WordEdge>], n: usize) -> Vec<Vec<ViterbiState>> {
         let mut dp: Vec<Vec<ViterbiState>> = vec![Vec::new(); n + 1];
         dp[0].push(ViterbiState {
@@ -261,7 +276,10 @@ impl<'a> GraphDecoder<'a> {
         dp
     }
 
-    /// 计算从当前状态经 word_edge 转移后的新分数。
+    /// 当前状态经 `edge` 转移后的新分数。
+    ///
+    /// 无语言模型时用「每音节长词奖励」替代 LM 打分，保证纯词库模式
+    /// 仍偏向长词；词条自身分数取 `ln` 压缩，避免高频词线性碾压转移概率。
     fn calculate_edge_score(
         &self,
         state: &ViterbiState,
@@ -444,7 +462,7 @@ impl<'a> GraphDecoder<'a> {
     }
 
     // ------------------------------------------------------------------
-    // 内部方法
+    // 内部方法：词图构建与回退拼接，仅供 decode 调用
     // ------------------------------------------------------------------
 
     /// 从音节图构建词图边
@@ -473,7 +491,8 @@ impl<'a> GraphDecoder<'a> {
         word_edges
     }
 
-    /// 用户词频 bonus
+    /// 用户词频 bonus：取 `ln(freq + 1)` 压缩量级，防止高频词以线性优势
+    /// 碾压词库评分。
     fn user_bonus(&self, text: &str) -> f64 {
         self.user_freqs
             .and_then(|m| m.get(text))
@@ -512,7 +531,8 @@ impl<'a> GraphDecoder<'a> {
             let mut new_results = Vec::new();
 
             if candidates.is_empty() {
-                // 无单字匹配，用拼音占位并惩罚；编码留空（学习侧跳过）
+                // 无单字匹配，用拼音占位并固定扣 5 分，使其排在真实候选之后；
+                // 编码留空（学习侧跳过）
                 for (segments, codes, score) in results {
                     let mut s = segments;
                     s.push(syllable.clone());
@@ -535,6 +555,8 @@ impl<'a> GraphDecoder<'a> {
 
             results = new_results;
             results.sort_by(|a, b| b.2.total_cmp(&a.2));
+            // 每步只保留 top-5 组合：组合数随音节数与候选数指数增长，
+            // 5 条足以覆盖常见单字歧义，又不会拖慢长句回退
             results.truncate(5);
             pos = next_pos;
 
@@ -689,7 +711,7 @@ mod tests {
         let lm = build_test_lm();
         let decoder = GraphDecoder::new(&dict).with_lm(&lm);
 
-        // 两种切分路径：zhong-guo-ren 和 zho-ng-guo-ren（后者不合法，仅测试）
+        // 只提供一条合法切分路径，验证 from_segmentations 建图后解码仍有结果
         let graph = SyllableGraph::from_segmentations(&[vec![
             "zhong".to_string(),
             "guo".to_string(),

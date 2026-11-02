@@ -1,4 +1,8 @@
-// 性能测试：比较 rime-dict 词典的内存占用
+//! 大词库压测脚本：生成 10 万条目的 `.dict.yaml`，测量 rime-dict 的加载与查询耗时。
+//!
+//! 以 `main` 形式手工运行，输出参考数据而非断言，用于评估词库规模对启动时间
+//! 与首屏候选延迟的影响；临时词库写在系统临时目录，结束时清理。
+
 use black_hole_engine::{Dictionary, RimeDict};
 use std::env;
 use std::fs;
@@ -9,7 +13,6 @@ use std::time::Instant;
 fn main() {
     println!("=== rime-dict Dictionary Performance Test ===\n");
 
-    // 创建一个大词库测试文件
     let test_dir = env::temp_dir().join("black_hole_perf_test");
     fs::create_dir_all(&test_dir).unwrap();
     let dict_path = test_dir.join("test_dict.dict.yaml");
@@ -33,7 +36,6 @@ fn main() {
         gen_time.as_secs_f64()
     );
 
-    // 测试加载性能
     println!("Loading dictionary...");
     let start = Instant::now();
 
@@ -42,7 +44,6 @@ fn main() {
             let load_time = start.elapsed();
             println!("Dictionary loaded in {:.2}s\n", load_time.as_secs_f64());
 
-            // 测试查询性能
             println!("Running query tests...");
             let start = Instant::now();
             for i in (0..100_000).step_by(1000) {
@@ -59,7 +60,6 @@ fn main() {
                 query_time.as_secs_f64() * 10_000.0
             );
 
-            // 测试前缀查询
             println!("Running prefix query tests...");
             let start = Instant::now();
             for i in 0..100 {
@@ -83,7 +83,6 @@ fn main() {
         }
     }
 
-    // 清理
     let _ = fs::remove_file(&dict_path);
     let _ = fs::remove_dir(&test_dir);
 }

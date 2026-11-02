@@ -1,11 +1,18 @@
+//! 候选词的网格布局与键盘导航：按估算宽度分行、数字键选址、方向键移动。
+//!
+//! 布局是纯几何估算（不依赖真实字形测量），引擎与 UI 共用同一实现，
+//! 保证数字键映射与 UI 渲染的行列划分一致。`_excluding` 变体用于把
+//! 首选词从网格中排除（首选词单独在首行展示）。
+
 use crate::Candidate;
 
 pub const CANDIDATE_WINDOW_WIDTH: f32 = 520.0;
 /// 内层可用宽度（扣除 Frame inner_margin 10 * 2）
 pub const AVAILABLE_WIDTH: f32 = CANDIDATE_WINDOW_WIDTH - 20.0;
-/// 展开状态可用宽度（与折叠状态保持一致，实现同一个界面）
+/// 展开状态可用宽度：与折叠状态保持相同，使两种状态的行列划分一致
 pub const EXPANDED_AVAILABLE_WIDTH: f32 = AVAILABLE_WIDTH;
 pub const ITEM_SPACING: f32 = 12.0;
+/// 单行上限与数字键 1-9 的列偏移一一对应，超出的候选靠方向键/翻页到达
 pub const MAX_PER_ROW: usize = 9;
 /// 候选词项外层 Frame 的左右内边距之和（inner_margin 4 * 2）
 pub const FRAME_PADDING_X: f32 = 8.0;
@@ -17,7 +24,10 @@ pub fn estimate_candidate_item_width(candidate: &Candidate) -> f32 {
     label_w + candidate.text.chars().count() as f32 * char_width + FRAME_PADDING_X
 }
 
-/// 将候选列表按可用宽度分行，可排除指定索引
+/// 按估算宽度把候选分行，返回每行对应的候选下标。
+///
+/// `excluded_index` 用于把首选词剔除出网格——首选词由 UI 独占首行展示，
+/// 不参与行列划分，数字键与方向键映射也必须与之保持一致。
 pub fn layout_candidates_into_rows_excluding(
     candidates: &[Candidate],
     available_width: f32,

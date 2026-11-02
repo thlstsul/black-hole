@@ -1,5 +1,9 @@
+//! Windows 开机自启实现：读写当前用户 Run 注册表键。
+//!
+//! 只操作 `HKCU`，无需管理员权限；写入值必须是带引号的完整 exe 路径，
+//! 否则含空格的路径会被拆成多个参数。
+
 #![cfg(target_os = "windows")]
-//! Windows：Run 注册表键
 
 use super::*;
 use std::env;

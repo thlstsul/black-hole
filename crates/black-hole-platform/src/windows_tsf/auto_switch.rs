@@ -1,19 +1,8 @@
-//! "根据光标周围文本自动切换中英模式"的 TSF 侧支持。
+//! "根据光标周围文本自动切换中英模式"的 TSF 侧评估（按键双向 + 聚焦时）。
 //!
-//! 英文模式下按键不被消费（OnTestKeyDown 直接放行），`handle_key_event_internal`
-//! 不会执行，因此两个方向分别挂钩：
-//! - 中文→英文：在 `handle_key_event_internal`（key_event.rs）已读到周围文本后、
-//!   发送 KeyEvent 之前评估；命中则切换模式、收尾并放行本次按键给应用；
-//! - 英文→中文：在 `OnTestKeyDown`（service.rs）中用本模块的
-//!   [`AutoSwitchEditSession`] 请求同步只读会话读取周围文本并评估；命中则切回
-//!   中文，本次按键按中文模式继续走原有消费逻辑。
-//!
-//! 另有聚焦时评估（[`FocusAutoSwitchSession`]，service.rs OnSetFocus 发起）：
-//! 把"首键才按语境纠正模式"提前到进入编辑器时，消除"进入时徽标显示英文、
-//! 首键才切回中文"的窗口期——徽标从第一帧起即与输入行为一致。
-//!
-//! 手动 Ctrl 切换（TSF 路径与全局钩子路径）会调用 `AutoModeSwitch::lock_manual`
-//! 锁定当时的语境基线：锁定期间同语境的自动建议被抑制，语境变化后自动解锁。
+//! 英文模式下 `OnTestKeyDown` 直接放行、不走 `handle_key_event_internal`，故中→英在
+//! 发送 `KeyEvent` 前评估、英→中在 `OnTestKeyDown` 内评估；聚焦时另起异步会话，
+//! 让徽标从第一帧起即与首键一致。手动 Ctrl 切换用 `lock_manual` 钉住语境基线。
 
 use super::caret::{read_surrounding_text, truncate_for_log};
 use super::key_event::context_changed;

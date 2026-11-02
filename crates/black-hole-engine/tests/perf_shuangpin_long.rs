@@ -1,9 +1,9 @@
-// 性能回归测试：验证双拼（小鹤）方案长输入"输入越多越卡顿"问题已修复。
-//
-// 历史问题：双拼每次按键会对无空格的连续全拼 `full_code` 做前缀查询，
-// 枚举全部切分路径并逐路径查表；且每次冷查询都会重新解析 58MB 词典表
-// （Table::load 约 3-7ms/次）。长输入下单键可达数百 ms 至数秒。
-// 修复：用 self_cell 缓存解析后的 Table/Prism，冷查询不再重复解析。
+//! 双拼（小鹤）长输入性能回归：钉住「逐键耗时不得随输入长度增长」这一底线。
+//!
+//! 历史问题：双拼每次按键都对无空格的连续全拼 `full_code` 做前缀查询，枚举全部
+//! 切分路径并逐路径查表，且每次冷查询都重新解析 58MB 词典表（`Table::load` 约
+//! 3-7ms/次），长输入下单键可达数百 ms 至数秒。修复用 self_cell 缓存解析结果。
+
 use black_hole_engine::{InputScheme, RimeDict, ShuangpinScheme, default_user_dict_dir};
 use black_hole_shared::{InputContext, KeyEvent, KeyState, Modifiers};
 use std::sync::Arc;
@@ -40,7 +40,7 @@ fn real_dict() -> Arc<RimeDict> {
     )
 }
 
-/// 逐键输入，返回每键耗时（µs）。scheme 在轮次间复位。
+/// 逐键输入并返回每键耗时；scheme 在轮次间复位，避免上一轮输入累积
 fn type_keys(scheme: &mut ShuangpinScheme, input: &str) -> Vec<Duration> {
     let c = ctx();
     scheme.reset();
@@ -72,6 +72,7 @@ fn report(input: &str, label: &str, per_key: &[Duration]) {
     );
 }
 
+/// 断言 42 键输入除冷启动首键外逐键平均 < 60ms（修复前约 990ms/键）
 #[test]
 fn bench_shuangpin_long_input() {
     let bigram_path = std::env::temp_dir().join("bh_perf_long_sp/user_bigram.txt");

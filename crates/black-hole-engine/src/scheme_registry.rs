@@ -1,3 +1,8 @@
+//! 方案注册表：按 `SchemeId` 创建已装配词典、用户词典与 Bigram 路径的方案实例。
+//!
+//! 创建发生在方案切换时，必须复用进程内共享的 `RimeDict` 与全局用户词典单例，
+//! 否则每次切换都要重新编译词库，学习成果也会分叉到不同实例。
+
 use crate::{
     InputScheme, PinyinScheme, RimeDict, ShuangpinScheme, default_user_dict_dir, global_user_dict,
 };
@@ -5,7 +10,7 @@ use black_hole_shared::SchemeId;
 use std::sync::Arc;
 use tracing::info;
 
-/// 方案注册表：根据 SchemeId 创建对应的输入方案实例
+/// 方案工厂：持有可选的词典路径，按方案 ID 装配对应实现
 pub struct SchemeRegistry {
     dict_path: Option<String>,
 }
@@ -21,7 +26,7 @@ impl SchemeRegistry {
         }
     }
 
-    /// 根据方案 ID 创建方案实例
+    /// 创建方案实例（每次方案切换都会调用，词典经 `RimeDict::shared` 进程内复用）
     pub fn create_scheme(&self, id: SchemeId) -> Box<dyn InputScheme> {
         let dict = self.load_dictionary();
         // 个人 Bigram 与用户词典同目录（两方案共用同一文件，共享学习成果）

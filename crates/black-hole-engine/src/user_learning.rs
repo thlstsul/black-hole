@@ -1,3 +1,9 @@
+//! 拼音与双拼共享的用户学习状态：用户词典、解码产物反查、Bigram 观测与防抖落盘。
+//!
+//! 两方案以组合方式持有本结构，学习路径完全共用，差异只来自各自的解码产物；
+//! 观测上下文 `prev_commit` 跨句保留（Escape/Reset 不清空），否则跨句 Bigram
+//! 只会退化成句内转移。
+
 use crate::scheme_helpers;
 use crate::syllable_graph::SyllableGraph;
 use crate::user_dict::SAVE_INTERVAL;
@@ -9,9 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tracing::debug;
 
-/// 拼音 / 双拼方案共享的用户学习状态：用户词典、词频缓存、解码产物缓存、
-/// Bigram 观测上下文与落盘防抖。两方案以组合方式持有，
-/// 学习/观测/落盘逻辑在此集中实现（原先两处逐行重复）。
+/// 两方案共享的学习状态（用户词典、词频缓存、解码产物缓存、Bigram 上下文）
 pub(crate) struct UserLearning {
     user_dict: Option<Arc<Mutex<UserDictionary>>>,
     /// 缓存用户词频（避免每次查询 SQLite）

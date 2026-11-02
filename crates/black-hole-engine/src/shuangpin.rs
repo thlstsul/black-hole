@@ -1,18 +1,18 @@
+//! 双拼编解码器（小鹤键位）：把成对的按键翻译回全拼编码，供词典按全拼查询。
+//!
+//! 双拼一个音节恒为两键（声母键 + 韵母键），故只需要一个 pending 缓冲等第二键；
+//! 零声母音节走小鹤的字母对规则单独处理。输出必须是全拼表面拼写（lv/nv、yong
+//! 等），与 RIME 词库编码严格一致，否则解码层查不到词。
+
 use crate::{Codec, CodecState, SyllableGraph};
 
 /// 小鹤双拼编解码器
 ///
-/// 将双拼按键序列转换为全拼编码，用于查询拼音词典。
-/// 小鹤双拼键位映射（标准）：
-/// - 声母：b/c/d/f/g/h/j/k/l/m/n/p/q/r/s/t/w/x/y/z 不变，ch→i, sh→u, zh→v
-/// - 韵母：a→a, b→in, c→ao, d→ai, e→e, f→en, g→eng, h→ang, i→i,
-///   j→an, k→uai, l→uang/iang, m→ian, n→iao, o→o/uo, p→ie, q→iu,
-///   r→uan, s→ong/iong, t→ue, u→u, v→ui/ü, w→ei, x→ia/ua, y→un,
-///   z→ou（现代小鹤键位 ing 由 k 键承担，无 ';' 键位）
-/// - 零声母：以韵母首字母为零声母（a/e/o）。单字母韵母重复（aa/oo/ee），
-///   双字母韵母保持全拼方式（ai/ei/ao/ou/an/en/er），
-///   三字母韵母为首字母加韵母所在键（ah→ang, eg→eng, os→ong）。
-///   i/u/ü 开头用 y/w/y 作声母加韵母映射。
+/// 声母键沿用字母表（ch→i、sh→u、zh→v），韵母键按小鹤标准布局；部分键位承载
+/// 互补韵母（k=uai/ing、l=uang/iang、o=o/uo、s=ong/iong、v=ui/ü、x=ua/ia），
+/// 需按声母分组消歧，分组依据见 `decode_consonant_pair`。
+/// 零声母：a/o/e 单韵母重复首字母（aa/oo/ee），双字母韵母保持全拼（ai/ei/ao/
+/// ou/an/en/er），三字母韵母为首字母加韵母所在键（ah→ang、eg→eng、os→ong）。
 pub struct ShuangpinCodec {
     syllables: Vec<String>,
     pending: String,
@@ -79,10 +79,15 @@ impl ShuangpinCodec {
         Some(format!("{} {}", spaced, initial))
     }
 
+    /// 双拼两键即一个音节，不存在多种切分，故音节图只有单条路径
     pub fn syllable_graph(&self) -> SyllableGraph {
         SyllableGraph::from_single_segmentation(&self.syllables)
     }
 
+    /// 删除末键，返回是否仍有输入
+    ///
+    /// 双拼每音节恒占 2 键，所以删掉一个音节后，残余尾串的起点可直接由
+    /// `音节数 × 2` 推出，无需回溯解析历史。
     pub fn pop(&mut self) -> bool {
         if self.full_input.is_empty() {
             return false;
@@ -93,7 +98,6 @@ impl ShuangpinCodec {
             self.pending.pop();
         } else if !self.syllables.is_empty() {
             self.syllables.pop();
-            // 双拼每个音节固定占2个输入字符
             self.pending = self.full_input[self.syllables.len() * 2..].to_string();
         }
 
@@ -148,6 +152,9 @@ impl Codec for ShuangpinCodec {
 }
 
 /// 获取声母键对应的全拼声母前缀
+///
+/// ch/sh/zh 在双拼里各占一键（i/u/v），这里必须展开成全拼声母，
+/// 否则待定声母前缀无法与词库编码对齐。
 const fn get_initial(ch: char) -> Option<&'static str> {
     match ch {
         'b' => Some("b"),
@@ -178,6 +185,10 @@ const fn get_initial(ch: char) -> Option<&'static str> {
 }
 
 /// 将两字符解码为全拼音节
+///
+/// 判断顺序即优先级：先认零声母单韵母（aa/oo/ee），再按辅音声母 + 韵母键解码，
+/// 最后才把首字母当作零声母韵母首字母——只有 a/e/o 会走到最后一步，i/u 作
+/// ch/sh 键、v 作 zh 键，必须以声母解释为准。
 fn decode_pair(first: char, second: char) -> Option<String> {
     // 零声母单韵母（首字母重复）
     match (first, second) {
@@ -212,7 +223,14 @@ fn decode_pair(first: char, second: char) -> Option<String> {
     }
 }
 
-/// 辅音声母 + 韵母解码
+/// 辅音声母 + 韵母键解码为全拼
+///
+/// 一个韵母键承载互补的多个韵母，只能按声母分组消歧，分组依据是普通话里该声母
+/// 实际存在的组合：k 键在 zh/ch/sh/g/k/h 后是 uai（这些声母没有 ing）；l 键在
+/// j/q/x/n/l 后是 iang、其余是 uang；o 键在 b/p/m/f/w/y 后是 o（没有 uo）、
+/// 其余是 uo；s 键在 j/q/x 后是 iong、其余是 ong；v 键在 l/n 后是 ü（lv/nv）、
+/// 其余是 ui；x 键在 j/q/x 后是 ia、其余是 ua。分组直接决定能否命中词库，
+/// 调整前务必对照音节表确认该声母确实没有默认韵母。
 fn decode_consonant_pair(initial: &str, second: char) -> Option<String> {
     let final_str = match second {
         'a' => "a",
@@ -591,7 +609,7 @@ mod tests {
     #[test]
     fn test_spaced_code_with_pending_initial_zero_initial() {
         // "aae": ["a"] + pending 'e'
-        // initial_to_pinyin('e') 返回 None（拼音无声母 e），所以不产生查询串
+        // get_initial('e') 返回 None（拼音无声母 e），所以不产生查询串
         let mut codec = ShuangpinCodec::new();
         for ch in "aae".chars() {
             codec.push(ch);
@@ -608,7 +626,7 @@ mod tests {
     fn test_spaced_code_with_pending_initial_multi() {
         // "vskk" 是4个字符偶数个，无 pending。
         // 改用 "vskkk": ["zhong", "kuai"] + pending "k"
-        // initial_to_pinyin('k') = Some("k") → "zhong kuai k"
+        // get_initial('k') = Some("k") → "zhong kuai k"
         let mut codec = ShuangpinCodec::new();
         for ch in "vskkk".chars() {
             codec.push(ch);

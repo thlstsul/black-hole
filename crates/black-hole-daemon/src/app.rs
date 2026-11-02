@@ -1,3 +1,9 @@
+//! 守护进程应用层：编排引擎 / 平台 IME / 候选窗 / 设置热更新线程，mpsc 互传命令。
+//!
+//! 引擎线程用 catch_unwind 隔离 panic——输入法不能因一次崩溃整体退出；
+//! 中英模式是运行时状态不持久化，重启回到中文，`auto_switch` 等设置项须恢复；
+//! daemon 自身写设置时同步 `last_applied` 基线，watcher 据此跳过自写事件。
+
 use crate::args::DaemonArgs;
 use crate::completion::{self, CompletionRequest};
 use black_hole_engine::{Engine, EngineBuilder};
@@ -45,9 +51,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry;
 use tracing_subscriber::util::SubscriberInitExt;
 
-/// 应用生命周期管理器
-///
-/// 负责初始化、线程编排、信号处理和优雅退出。
+/// 生命周期编排的命名空间：无实例状态，所有步骤以关联函数暴露。
 pub struct App;
 
 impl App {
@@ -124,15 +128,10 @@ impl App {
 
         let default_theme = settings_mgr.settings().theme;
 
-        // 运行时方案/主题/中英模式/自动切换开关状态，平台线程通过 IPC GetSettings 读取，dispatch 时同步更新
-        // 中英模式是运行时状态而非设置项：daemon 启动播种为中文（false），
-        // 会话内由 SetInputMode/SetInputModeTransient 更新共享状态，不持久化
-        // settings.json，重启后回到中文。中英模式的权威是聚焦实例的本地
-        // mode_switch：聚焦（OnSetFocus）与切换/自动切换时由 TSF 实例上报，
-        // 本共享状态由这些上报（及 Show 命令声明的模式值）回写刷新——
-        // 连接/重连时不向实例回写模式（见 sync_settings_from_daemon）。
-        // auto_switch 是持久化设置项，须在启动时从 settings 恢复，否则用户开启的
-        // 自动切换在 daemon 重启后静默失效（直到下次手动切换或热更新才恢复）。
+        // 运行时方案/主题/中英模式/自动切换：平台线程经 IPC GetSettings 读取，
+        // dispatch 时同步更新。中英模式的权威是聚焦实例的本地 mode_switch，
+        // 本状态只由 TSF 上报与 Show 命令回写，不落盘（重启回到中文）；
+        // auto_switch 是持久化项，须在启动时恢复，否则用户开启的自动切换静默失效。
         let current_settings: Arc<Mutex<RuntimeSettings>> = Arc::new(Mutex::new(
             Self::seed_runtime_settings(settings_mgr.settings(), default_scheme, default_theme),
         ));
@@ -142,14 +141,14 @@ impl App {
         let last_applied_settings: Arc<Mutex<Settings>> =
             Arc::new(Mutex::new(settings_mgr.settings().clone()));
 
-        // UI 渲染线程（只处理候选窗相关命令）
         let (ui_render_tx, ui_render_rx) = mpsc::channel::<UiCommand>();
         let initial_cw = settings_mgr.settings().candidate_window.clone();
         let ui_handle = thread::spawn(move || {
             run_candidate_window(ui_render_rx, default_theme, initial_cw);
         });
 
-        // 引擎线程（带 panic 恢复）
+        // 引擎线程带 panic 恢复（见 run_engine_thread）：单条命令崩溃只丢一次输入，
+        // 不把整个 daemon 带走
         let engine_handle = Self::spawn_engine_thread(
             Arc::clone(&engine),
             engine_rx,
@@ -160,7 +159,6 @@ impl App {
             Arc::clone(&completion_generation),
         );
 
-        // LLM 补全 worker 线程：独立异步调用，绝不阻塞引擎按键管线
         let completion_stop = Arc::new(AtomicBool::new(false));
         let completion_handle = Self::spawn_completion_worker(
             completion_rx,
@@ -178,7 +176,6 @@ impl App {
         let current_for_dispatch = Arc::clone(&current_settings);
         let last_applied_for_dispatch = Arc::clone(&last_applied_settings);
 
-        // 平台线程（后台运行，避免阻塞主线程）
         let _platform_handle = thread::spawn(move || {
             if let Err(e) =
                 run_platform(engine_tx, platform_rx, ui_tx_for_platform, current_settings)
@@ -187,8 +184,7 @@ impl App {
             }
         });
 
-        // 设置热更新线程：阻塞在 watch_rx 上，独立于主循环处理 settings.json 变更，
-        // 设置面板保存后实时热应用。主循环只需专注分发 UI 命令。
+        // 设置热更新线程独立于主循环，主循环只专注分发 UI 命令（详见 spawn_settings_watcher）
         let watch_config_path = settings_mgr.config_path().clone();
         let watch_engine_tx = engine_tx_for_ui_dispatch.clone();
         let watch_ui_render_tx = ui_render_tx.clone();
@@ -238,7 +234,7 @@ impl App {
         Ok(())
     }
 
-    /// 引擎线程（带 panic 恢复）
+    /// 启动引擎线程；panic 恢复在 `run_engine_thread` 内部完成。
     fn spawn_engine_thread(
         engine: Arc<Mutex<Engine>>,
         engine_rx: mpsc::Receiver<EngineCommand>,
@@ -598,10 +594,8 @@ impl App {
 
     /// 依据持久化设置初始化运行时共享状态。
     ///
-    /// `auto_switch` 是持久化设置项（settings.json 的 auto_switch_mode），
-    /// 启动时必须恢复，否则用户开启的自动切换在 daemon 重启后静默失效；
-    /// `english` 是运行时状态而非设置项，启动播种为中文（false），
-    /// 会话内由 SetInputMode/SetInputModeTransient 更新。
+    /// 只恢复 `auto_switch`（settings.json 的 auto_switch_mode）——不恢复会让用户
+    /// 开启的自动切换在重启后静默失效；`english` 属会话内状态，恒由 new() 播种为中文。
     fn seed_runtime_settings(
         settings: &Settings,
         default_scheme: SchemeId,
@@ -642,7 +636,11 @@ impl App {
         mgr
     }
 
-    /// 以磁盘最新可用值为基线修改设置，保存并同步 last_applied。
+    /// 以磁盘最新可用值为基线修改设置，保存并同步 `last_applied`。
+    ///
+    /// 先克隆基线再读盘：`settings_manager_with_latest` 内部要加载 settings.json，
+    /// 不能持 `last_applied` 锁跨磁盘 I/O（watcher 线程每次文件变更也要拿该锁）。
+    /// 写入顺序是先同步基线再 save，让 watcher 看到新文件时基线已是新值，跳过自写事件。
     fn modify_and_save_settings<F>(last_applied: &Arc<Mutex<Settings>>, mutate: F)
     where
         F: FnOnce(&mut Settings),
@@ -678,10 +676,7 @@ impl App {
             UiCommand::SwitchScheme(scheme_id) => {
                 info!("UI dispatch: switch to {:?}", scheme_id);
                 let _ = engine_tx.send(EngineCommand::SwitchScheme(scheme_id));
-                // 持久化到设置，使重启后保持本次选择
-                // 先克隆基线再读盘：settings_manager_with_latest 内部会加载
-                // settings.json，避免持 last_applied 锁跨磁盘 I/O（watcher
-                // 线程每次文件变更也要获取该锁，缩短锁竞争窗口）。
+                // 持久化到设置，使重启后保持本次选择（读盘/锁顺序见 modify_and_save_settings）
                 Self::modify_and_save_settings(last_applied, |s| s.default_scheme = scheme_id);
                 // 同步共享状态，使平台线程（IPC GetSettings）返回最新值
                 {
@@ -692,7 +687,6 @@ impl App {
             UiCommand::SetTheme(theme) => {
                 info!("UI dispatch: set theme to {:?}", theme);
                 Self::modify_and_save_settings(last_applied, |s| s.theme = theme);
-                // 同步共享状态
                 {
                     let mut cur = current_settings.lock().unwrap();
                     cur.theme = theme;
@@ -761,16 +755,11 @@ impl App {
         }
     }
 
-    /// 热应用磁盘上的新设置（设置面板保存后由主循环轮询触发）。
+    /// 热应用磁盘上的新设置（watcher 线程在 settings.json 变更后调用）。
     ///
-    /// 只对发生变化的部分生效，避免无谓的命令/重建开销：
-    /// - 主题：同步共享状态并通知候选窗线程
-    /// - 默认方案：通知引擎线程切换方案
-    /// - 自启动：平台写入（注册表 Run 键 / XDG autostart 文件）
-    /// - 候选窗参数：通知候选窗线程热更新字号/最大候选数
-    /// - 按键绑定：通知引擎线程热更新按键映射
-    /// - 自动切换中英模式开关：同步共享状态，供平台层每次评估时读取
-    /// - LLM 补全：更新补全 worker 的配置
+    /// 逐项比对 `new` / `old` 只应用真正变化的部分，避免无谓的命令发送与窗口重建。
+    /// 平台副作用（自启动写注册表）与共享状态（`RuntimeSettings`）必须在这里
+    /// 一并同步，否则平台线程的 IPC GetSettings 会读到旧值。
     fn apply_settings_hot(
         new: &Settings,
         old: &Settings,
@@ -895,6 +884,7 @@ impl App {
     // 优雅退出
     // ------------------------------------------------------------------
 
+    /// 按依赖顺序终止各线程并 join（退出顺序见段内注释）。
     fn graceful_shutdown(parts: ShutdownParts) {
         info!("Shutting down daemon...");
         let ShutdownParts {
@@ -908,28 +898,21 @@ impl App {
             completion_stop,
         } = parts;
 
-        // 停止设置热更新线程：置位停止信号，其 recv_timeout 循环会退出
+        // 退出顺序：先置位停止信号 / 发送 Shutdown·Exit 唤醒各线程阻塞的 recv，
+        // 再逐个 join——均带 5 秒超时，单个线程挂死不能阻断整个退出流程
         watch_stop.store(true, Ordering::Relaxed);
-
-        // 停止 LLM 补全 worker 线程：置位停止信号，其 recv_timeout 循环会退出
         completion_stop.store(true, Ordering::Relaxed);
 
-        // 通知引擎线程退出：发送 Shutdown 唤醒其阻塞的 recv，使其及时结束
         if engine_tx.send(EngineCommand::Shutdown).is_err() {
             warn!("Engine channel closed, engine thread may have already exited");
         }
-
-        // 通知 UI 退出
         if ui_tx.send(UiCommand::Exit).is_err() {
             warn!("UI channel closed, UI thread may have already exited");
         }
 
-        // 等待设置热更新线程结束（5 秒超时）
         if !Self::join_with_timeout(watch_handle, "SettingsWatcher", Duration::from_secs(5)) {
             warn!("Settings watcher thread did not exit within timeout");
         }
-
-        // 等待 LLM 补全 worker 线程结束（5 秒超时）
         if !Self::join_with_timeout(
             completion_handle,
             "CompletionWorker",
@@ -937,19 +920,18 @@ impl App {
         ) {
             warn!("Completion worker thread did not exit within timeout");
         }
-
-        // 等待引擎线程结束（5 秒超时）
         if !Self::join_with_timeout(engine_handle, "Engine", Duration::from_secs(5)) {
             warn!("Engine thread did not exit within timeout");
         }
-
-        // 等待 UI 线程结束（5 秒超时）
         if !Self::join_with_timeout(ui_handle, "UI", Duration::from_secs(5)) {
             warn!("UI thread did not exit within timeout");
         }
     }
 
-    /// 等待线程结束，带超时
+    /// 等待线程结束并返回是否已退出（true 含 panic 结束的情况）。
+    ///
+    /// `JoinHandle::join` 没有超时版本，故另起一个线程去 join，再用
+    /// `recv_timeout` 等待结果——超时即放弃等待，避免单个挂死线程卡住退出流程。
     fn join_with_timeout(handle: thread::JoinHandle<()>, name: &str, timeout: Duration) -> bool {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
@@ -969,10 +951,6 @@ impl App {
     }
 }
 
-// ------------------------------------------------------------------
-// 平台适配
-// ------------------------------------------------------------------
-
 /// 优雅退出所需的线程句柄与通知通道（聚合参数，避免过长函数签名）
 struct ShutdownParts {
     engine_tx: mpsc::Sender<EngineCommand>,
@@ -987,8 +965,8 @@ struct ShutdownParts {
 
 /// Composing 结果且存在选中候选时，向 LLM 补全 worker 投递请求。
 ///
-/// 仅投递、绝不等待：LLM 结果经异步双通道回传，未就绪时 Tab 回退为
-/// 仅提交选中词，与无补全行为一致。含首选（index 0）。
+/// 仅投递、绝不等待：结果经异步双通道回传，未就绪时 Tab 回退为只提交
+/// 选中词，与无补全行为一致。选中首选（index 0）时同样触发补全。
 fn maybe_request_completion(
     result: &SchemeResult,
     ctx: &InputContext,
@@ -1066,7 +1044,6 @@ mod tests {
 
     #[test]
     fn seed_runtime_settings_auto_switch_disabled_by_default() {
-        // 未开启自动切换时保持关闭
         let settings = Settings::default();
         let runtime = App::seed_runtime_settings(&settings, SchemeId::Pinyin, Theme::Dark);
         assert!(!runtime.auto_switch);
@@ -1144,7 +1121,6 @@ mod tests {
         // 文件不存在（首次运行）：默认值合法，视为加载成功（load_ok=true），
         // 不得误判为失败而用 last_applied 覆盖
         let path = temp_config_path("missing");
-        // 不创建文件
         let last_applied = Settings {
             default_scheme: SchemeId::Shuangpin,
             ..Settings::default()

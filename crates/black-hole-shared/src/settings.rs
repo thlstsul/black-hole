@@ -1,3 +1,7 @@
+//! 持久化设置（settings.json）与 daemon 运行时共享状态的定义。
+//!
+//! 持久化项新增字段必须 `#[serde(default)]` 兼容旧配置文件；运行时
+//! `RuntimeSettings` 不落盘，由 daemon 持有并经 IPC 供各平台实例同步。
 use serde::{Deserialize, Serialize};
 
 use crate::candidate::SchemeId;

@@ -1,3 +1,9 @@
+//! 中英模式切换的状态机：Ctrl 快捷键切换与基于语境的自动切换。
+//!
+//! 状态保留在平台层（不经过引擎），因为英文模式下平台层直接放行按键、
+//! 不建合成。全局键盘钩子与 TSF 回调两条路径共用同一状态机实例，
+//! "单次切换"不变量及钩子/TSF 双路径时序见 lib.rs 测试段的说明。
+
 /// 中英文输入模式切换状态机（Ctrl 键触发）
 ///
 /// 按下 Ctrl 时标记切换候选；按住 Ctrl 期间按下任意其他键则取消候选；
@@ -10,17 +16,19 @@ pub struct InputModeSwitch {
 }
 
 impl InputModeSwitch {
-    /// 当前是否为英文输入模式
     pub fn is_english(&self) -> bool {
         self.english
     }
 
-    /// Ctrl 键按下
+    /// 标记一次 Ctrl 按下：若其间没有其他键按下，松开时即切换模式。
+    ///
+    /// 幂等——全局钩子与 TSF 回调会各调用一次，重复调用不影响语义。
     pub fn ctrl_pressed(&mut self) {
         self.ctrl_pending = true;
     }
 
-    /// 其他键按下；`ctrl_held` 表示 Ctrl 仍处于按住状态
+    /// 按住 Ctrl 期间按下了其他键（组合键）：取消本次切换候选，
+    /// 避免 `Ctrl+C`、`Ctrl+Shift` 等组合被误判为模式切换。
     pub fn other_key_pressed(&mut self, ctrl_held: bool) {
         if ctrl_held {
             self.ctrl_pending = false;
@@ -69,21 +77,16 @@ pub enum ModeSuggestion {
     /// 输入 `123` 不应被切回中文。
     DigitsOnly,
     /// 无信号：空白/无上下文/文本读取失败。英文模式下默认回切中文
-    /// （见 [`AutoModeSwitch::evaluate`]）。作为 Default 对应"无采样"
-    /// 语境（与旧 Option<bool> 的 None 语义一致）。
+    /// （见 [`AutoModeSwitch::evaluate`]）。作为 Default 对应"无采样"语境。
     #[default]
     Neutral,
 }
 
 /// 根据光标周围文本推断目标输入模式。
 ///
-/// 前文从末尾向前逐字符扫描，跳过 Unicode 空白、ASCII 标点与 ASCII 数字
-/// （数字中性：中英文语境都会出现，不构成切换信号），命中的第一个强信号
-/// 字符决定结果：ASCII 字母 → [`ModeSuggestion::English`]；CJK 字符或中文
-/// 标点 → [`ModeSuggestion::Chinese`]；其它字符（如 emoji、其它文字）视为
-/// 中性继续向前。前文无强信号时，再对后文从头向后做同样扫描；均无强信号
-/// 时，任一侧扫描路径上出现过数字则返回 [`ModeSuggestion::DigitsOnly`]，
-/// 否则返回 [`ModeSuggestion::Neutral`]。
+/// 先向前扫描前文，无强信号再向后扫描后文。强信号优先于数字弱中性——
+/// 只有两侧都无强信号时，扫描路径上出现过的数字才单独构成
+/// [`ModeSuggestion::DigitsOnly`]，否则为 [`ModeSuggestion::Neutral`]。
 pub fn suggest_input_mode(preceding: Option<&str>, following: Option<&str>) -> ModeSuggestion {
     let preceding_result = preceding.map_or(ModeSuggestion::Neutral, |text| {
         scan_mode_signal(text.chars().rev())
@@ -111,9 +114,10 @@ pub fn suggest_input_mode(preceding: Option<&str>, following: Option<&str>) -> M
     }
 }
 
-/// 逐字符扫描强信号：ASCII 字母 → 英文；CJK 字符/中文标点 → 中文；
-/// 空白与 ASCII 标点跳过；ASCII 数字记录为弱中性后继续扫描。
-/// 扫描结束仍无强信号时：路径上出现过数字 → DigitsOnly，否则 Neutral。
+/// 扫描字符序列，返回第一个强信号所对应的模式。
+///
+/// 数字不中断扫描而是记为弱中性标记，因此 `abc123` 判为英文、`章节3`
+/// 判为中文、`123` 单独判为数字中性。
 fn scan_mode_signal(chars: impl Iterator<Item = char>) -> ModeSuggestion {
     let mut saw_digit = false;
     for ch in chars {
@@ -139,7 +143,6 @@ fn scan_mode_signal(chars: impl Iterator<Item = char>) -> ModeSuggestion {
     }
 }
 
-/// 是否 CJK 字符或中文标点（全角字符）
 fn is_cjk_or_zh_punct(ch: char) -> bool {
     matches!(ch,
         '\u{4E00}'..='\u{9FFF}'      // CJK 统一表意文字

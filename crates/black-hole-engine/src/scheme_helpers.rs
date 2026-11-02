@@ -1,3 +1,9 @@
+//! 拼音 / 双拼方案共享的按键分发与上屏簿记。
+//!
+//! 两方案仅在编码表示上不同（拼音看 full_code，双拼看原始按键串），
+//! 按键语义统一收敛到 dispatch_key 与各 handle_*，差异经 [`SchemeKeyCore`] 钩子注入；
+//! 用户学习（用户词典、个人 Bigram）也在此统一校验去重，避免占位串污染。
+
 use crate::graph_decoder::{MAX_WORD_SYLLABLES, for_each_syllable_prefix};
 use crate::punctuation::{QuotePair, convert_punctuation};
 use crate::syllable_graph::SyllableGraph;
@@ -206,6 +212,7 @@ pub(super) fn handle_arrow_key_nav(
         GridDirection::Down => {
             if !*expanded {
                 *expanded = true;
+                // 从折叠态展开且仍停在首选时下移一格，避免方向键看起来没反应
                 if *selected_index == 0 && candidates.len() > 1 {
                     *selected_index = 1;
                 }
@@ -363,12 +370,17 @@ impl<'a> CandidateSet<'a> {
     }
 }
 
-/// 用户词频上屏 boost。
+/// 用户词频上屏 boost：`score * 50 + 500`，增量上限 3000。
+///
+/// 底数 500 让刚学过的词立刻压过词库同码候选；乘 50 使多次上屏继续拉开差距；
+/// 上限避免长期高频词永久霸榜。
 pub(super) fn user_boost(score: i64) -> i64 {
     (score * 50).min(3000) + 500
 }
 
 /// 记录用户上屏：校验精确匹配后写入用户词典并刷新词频缓存。
+///
+/// 只有词典在该编码下确实存在该文本才记录，避免同码的其他候选被误当作用户词。
 pub(super) fn record_user_commit(
     code: &str,
     text: &str,
@@ -437,7 +449,9 @@ pub(super) trait SchemeKeyCore {
     fn commit_current(&mut self) -> String;
     fn learn_text(&mut self, text: &str);
 
-    // ---- 默认实现：纯状态访问，经 compose()/codec_mut() 完成 ----
+    // ------------------------------------------------------------------
+    // 默认实现：纯状态访问，经 compose()/codec_mut() 完成
+    // ------------------------------------------------------------------
 
     fn temp_english_buffer(&mut self) -> &mut Option<String> {
         &mut self.compose_mut().english_buffer
@@ -551,11 +565,10 @@ fn handle_backspace_key(core: &mut dyn SchemeKeyCore) -> SchemeResult {
     composing_result(core, code, candidates)
 }
 
+/// 无活动编码时透传给应用（Linux 非合成态会把 Esc 直接送引擎，吞掉会丢失
+/// 应用自身的 Esc）；有活动编码时取消输入（通知平台层结束合成并隐藏候选窗）。
+/// Windows 侧 TSF 仅在合成中拦截 Esc，故无编码分支在 Windows 不会出现。
 fn handle_escape_key(core: &mut dyn SchemeKeyCore) -> SchemeResult {
-    // 无活动编码时透传给应用（Linux 非合成态会把 Esc 直接送引擎，
-    // 吞掉会丢失应用自身的 Esc）；有活动编码时取消输入（通知平台层
-    // 结束合成并隐藏候选窗）。Windows 侧 TSF 仅在合成中拦截 Esc，
-    // 故此分支在 Windows 必为有编码态。
     if !core.has_active_code() {
         return SchemeResult::Ignored;
     }
@@ -587,9 +600,9 @@ fn handle_space_key(core: &mut dyn SchemeKeyCore) -> SchemeResult {
     }
 }
 
+/// Enter 原样上屏编码：同无候选的 Space，视为临时英文结束上屏，
+/// 让平台层以英文为基线锁定自动切换；空编码不锁定。
 fn handle_enter_key(core: &mut dyn SchemeKeyCore) -> SchemeResult {
-    // Enter 原样上屏编码：同无候选 Space，视为临时英文结束上屏，
-    // 让平台层以英文为基线锁定自动切换。空编码不锁定。
     let code = core.composing_code();
     let temporary_english = !code.is_empty();
     core.reset_input();

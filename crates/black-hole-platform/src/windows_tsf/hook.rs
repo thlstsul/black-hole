@@ -1,22 +1,8 @@
-//! WH_KEYBOARD_LL 全局键盘钩子：检测单独 Ctrl 键的按下/松开并切换中英文模式。
+//! WH_KEYBOARD_LL 全局键盘钩子：检测单独 Ctrl 的按下/松开并切换中英文模式。
 //!
-//! Chrome 等应用不把修饰键（以及部分组合键）的按下/松开事件转发给 TSF 的
-//! `ITfKeyEventSink`，导致基于 `ITfKeystrokeMgr` 的 Ctrl 切换在 Chrome 中失效。
-//! 这里改用系统级低层键盘钩子直接读取物理按键状态，绕过应用的 TSF 转发行为。
-//!
-//! 语义与 TSF 路径一致：按下 Ctrl 标记切换候选；按住 Ctrl 期间按下其他键
-//! （如 Ctrl+C、Ctrl+Shift）取消候选；单独松开 Ctrl 时切换中英文模式。
-//! 本钩子只观察按键、从不消费按键本身，保证 Ctrl+C 等组合键正常工作。
-//!
-//! 钩子回调运行在安装钩子的线程（Activate 所在的应用 UI 线程，自带消息循环）上，
-//! 按"实例级前台焦点标志 → 前台窗口所属线程"的顺序在 `ACTIVE_SERVICES`
-//! 注册表中定位**当前真正持有输入焦点**的那个服务实例并切换。
-//!
-//! WH_KEYBOARD_LL 是全局钩子：每个装有本输入法的进程都会被系统投递每一次
-//! 按键事件。因此**本进程不在前台时绝不能切换自己的实例**（否则同一次 Ctrl
-//! 会被前后台两个实例各切一次，两边模式相位不同时徽标就与正在输入的实例
-//! 相反，后台实例的 Show 还会抢走 daemon 的"聚焦连接"）。选择规则见
-//! [`pick_toggle_target`]。
+//! Chrome 等应用不把修饰键事件转发给 TSF 的 `ITfKeyEventSink`，故改用低层钩子直接读物理键；
+//! 钩子只观察、从不消费按键。回调跑在安装钩子的线程上，而全局钩子会把每次按键投递给所有装有
+//! 本输入法的进程，故必须先确认本进程持有输入焦点（选择规则见 [`pick_toggle_target`]）。
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -172,7 +158,6 @@ fn install_hook() {
     }
 }
 
-/// 判断虚拟键是否为 Ctrl（含左右键）。
 fn is_ctrl_vk(vk: u32) -> bool {
     vk == VK_CONTROL.0 as u32 || vk == VK_LCONTROL.0 as u32 || vk == VK_RCONTROL.0 as u32
 }
@@ -186,7 +171,7 @@ unsafe extern "system" fn keyboard_hook_proc(
 ) -> LRESULT {
     // ncode < 0 时必须无条件转发给下一个钩子。
     if ncode >= 0 {
-        // SAFETY: 低层钩子回调的 lparam 保证指向有效的 KBDLLHOOKSTRUCT。
+        // 安全性：低层钩子回调的 lparam 保证指向有效的 KBDLLHOOKSTRUCT。
         let msg = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let vk = msg.vkCode;
         let event = wparam.0 as u32;
@@ -251,21 +236,18 @@ fn foreground_thread_id() -> Option<u32> {
 ///
 /// 钩子是**进程级**观察者：每个装有本输入法的进程都安装一份 WH_KEYBOARD_LL，
 /// 系统对每次按键都会投递到所有进程的钩子。若不判断本进程是否在前台，后台
-/// 进程的钩子也会把自己的实例切换一次并向 daemon 上报模式/Show 徽标——同一次
-/// Ctrl 被两个实例（甚至两个不同进程）各切一次，两边模式相位不同时徽标就与
-/// 真正在输入的实例相反（取反）；后台实例的 Show 还会抢走 daemon 的
-/// "聚焦连接"（此后前台窗口的 Hide/位置更新被仲裁丢弃）。
+/// 进程的钩子也会切换自己的实例并上报模式/Show——同一次 Ctrl 被两个实例
+/// （甚至两个进程）各切一次，相位不同时徽标就与真正在输入的实例相反；后台
+/// 实例的 Show 还会抢走 daemon 的"聚焦连接"（此后前台窗口的 Hide/位置更新
+/// 被仲裁丢弃）。
 ///
-/// 输入：
-/// - `focused_tid`：`OnSetFocus` 记录的 TSF 前台线程（进程级记录，可能被
-///   迟到/别实例的回调覆盖或清除）；
-/// - `focused_claimed`：`focused_tid` 对应的实例自身仍自称持有 TSF 键盘焦点
-///   （实例级标志，见 [`ServiceInner::foreground`]）；
-/// - `win_tid`：前台窗口所属线程，仅当该窗口属于本进程时为 `Some`；
-/// - `instances`：(线程 id, 该实例是否自称前台)。
+/// 输入：`focused_tid` 为 `OnSetFocus` 记录的进程级前台线程（可能被迟到或
+/// 别实例的回调覆盖/清除），`focused_claimed` 表示该线程仍在自称前台集合内，
+/// `win_tid` 为前台窗口所属线程（仅当窗口属于本进程时为 `Some`），
+/// `instances` 为 (线程 id, 该实例是否自称前台)。
 ///
 /// 选择优先级（规则 1 要求前台窗口属于本进程；后台残留认领的误切换由
-/// on_ctrl_released 的同线程 GetFocus 权威校验兜底）：
+/// [`on_ctrl_released`] 的同线程 GetFocus 权威校验兜底）：
 /// 1. 进程级焦点记录 + 该实例在自称前台集合内：信息最完整（同进程多实例）；
 /// 2. 恰好一个实例自称前台：进程级记录被清除/覆盖时的兜底，同时覆盖
 ///    UWP 等前台窗口属于宿主进程（win_tid=None）的场景；
@@ -363,32 +345,35 @@ fn foreground_service() -> Option<(u32, Arc<Mutex<ServiceInner>>)> {
     instances.into_iter().find(|(tid, _)| *tid == target)
 }
 
+/// 记录"Ctrl 已按下"，武装进程级手势（不触碰任何实例）。
+///
+/// 与 TSF 路径共享同一份 pending，一次手势在进程内只可能被消费一次
+/// （见 `CTRL_GESTURE_PENDING`）。不能用 GetAsyncKeyState 校验"物理键仍按着"：
+/// 低层钩子回调在该按键注入输入流之前执行，异步键状态尚未更新，按下的
+/// Ctrl 会读到"未按下"，手势永远不武装；回调队列内按下先于松开派发
+/// （同一线程按序处理），不存在迟到按下重新武装已消费手势的乱序。
 fn on_ctrl_pressed() {
-    // 只武装进程级手势，不触碰任何实例：与 TSF 路径共享同一份 pending，
-    // 一次手势在进程内只可能被消费一次（见 CTRL_GESTURE_PENDING）。
-    // 注意不能用 GetAsyncKeyState 校验"物理键仍按着"：低层钩子回调在该
-    // 按键事件注入输入流之前执行，异步键状态尚未更新，按下的 Ctrl 会读到
-    // "未按下"，导致手势永远不武装、切换失效。回调队列内按下先于松开派发
-    // （同一线程按序处理），不存在"迟到按下重新武装已消费手势"的乱序。
     gesture_ctrl_pressed();
 }
 
+/// 按住 Ctrl 期间按下其他键（Ctrl+C、Ctrl+Shift）时取消切换候选。
+///
+/// 只取消进程级手势、不触碰实例；"Ctrl 是否按住"由调用方依据钩子回调
+/// 自身的 `CTRL_DOWN` 跟踪判定（GetAsyncKeyState 在低层钩子回调里不可靠，
+/// 见 [`on_ctrl_pressed`]），此处无条件取消。
 fn on_other_key_pressed() {
-    // 按住 Ctrl 期间按下其他键（Ctrl+C、Ctrl+Shift）：取消切换候选。
-    // 只取消进程级手势，不触碰任何实例。"Ctrl 是否按住"由调用方依据
-    // 钩子回调自身的 CTRL_DOWN 跟踪判定（GetAsyncKeyState 在低层钩子
-    // 回调里不可靠，见 on_ctrl_pressed 注释），此处无条件取消。
     gesture_other_key_pressed(true);
 }
 
+/// 单独松开 Ctrl：定位目标实例、校验焦点，最后消费手势并翻转模式。
+///
+/// 手势必须**最后**消费：若先取票后验货，钩子侧任何早期放弃（本进程不在
+/// 前台、焦点认领残留校验失败）都会吃掉手势——TSF OnTestKeyUp 路径随后
+/// 拿到 false 提前返回，用户刻意按下的 Ctrl 切换被静默吞掉。验证通过才
+/// 消费则相反：钩子放弃时手势仍武装，聚焦实例的 TSF 路径可接管（优雅
+/// 降级）；TSF 先消费时本函数拿到 false 直接返回，一次手势恰好被一条路径
+/// 消费。
 fn on_ctrl_released() {
-    // 先解析目标并完成焦点校验，**最后**才消费进程级手势：若在解析前就
-    // 消费（先取票后验货），钩子侧任何早期放弃（本进程不在前台、焦点认领
-    // 残留校验失败）都会把手势吃掉——TSF OnTestKeyUp 路径随后拿到 false
-    // 提前返回，用户刻意按下的 Ctrl 切换被静默吞掉。改为验证通过后才
-    // 消费：钩子早期放弃时手势仍处于武装状态，聚焦实例的 TSF 路径仍可
-    // 接管（恢复旧实例级状态机的优雅降级）；反之若 TSF 路径先消费，本
-    // 函数拿到 false 直接返回，一次手势在进程内仍恰好被一条路径消费。
     let Some((target_tid, inner)) = foreground_service() else {
         debug!("hook: 未找到前台服务实例，手势留给 TSF 路径处理");
         return;

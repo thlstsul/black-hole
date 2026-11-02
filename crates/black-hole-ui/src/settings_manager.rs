@@ -1,3 +1,8 @@
+//! settings.json 的加载与保存。
+//!
+//! 关键不变量：文件损坏/半写时加载回退默认值并标记失败（`load_ok`），
+//! 调用方不得把默认值写回磁盘覆盖真实设置；文件不存在视为首次运行的
+//! 合法默认状态。
 use black_hole_shared::Settings;
 use directories::ProjectDirs;
 use serde_json::{from_str, to_string_pretty};
@@ -7,7 +12,6 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use tracing::{error, info, warn};
 
-/// 设置管理器：负责设置的加载、保存和默认值
 pub struct SettingsManager {
     settings: Settings,
     config_path: PathBuf,
@@ -45,9 +49,8 @@ impl SettingsManager {
 
     /// 磁盘加载是否成功。
     ///
-    /// `false` 表示文件存在但读取/解析失败（如半写文件或损坏），
-    /// 此时 `settings()` 是默认值回退而非文件内容；调用方应避免把
-    /// 默认值写回磁盘覆盖真实设置。文件不存在视为成功（默认值合法）。
+    /// 调用方据此判断 `settings()` 能否作为可信基线：返回 false 时它是默认值
+    /// 回退，写回磁盘会覆盖用户的真实设置。
     pub fn load_ok(&self) -> bool {
         self.load_ok
     }

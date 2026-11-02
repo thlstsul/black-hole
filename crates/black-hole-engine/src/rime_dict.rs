@@ -1,12 +1,8 @@
-//! 基于 `rime-dict` crate 的词典实现（替代原 SQLite 词典）。
+//! 基于 `rime-dict` 二进制表（`.prism.bin` / `.table.bin`）的词典实现。
 //!
-//! 编译管线：`.dict.yaml` 解析 → 递归 import → 缺码词条自动注音（pinyin crate）
-//! → `PrismBuilder` / `TableBuilder` 构建 → 缓存到本地 `.prism.bin` / `.table.bin`。
-//!
-//! 查询映射：
-//! - `lookup`（精确）→ `Table::query_phrases`（四级以上长词条按完整编码过滤）
-//! - `prefix_lookup`（前缀）→ 音节切分 + 末音节前缀扩展 + `Table::query_prefix`
-//!   （切分路径去重 + 前缀结果按音节序列缓存，避免重复输入时的全量重查）
+//! 编译管线：`.dict.yaml` 解析 → 递归 import → 缺码词条自动注音 → Prism / Table 构建 → 落盘缓存；
+//! 查询通过 self_cell 自引用缓存避免每次解析 58MB 表，前缀结果按音节序列缓存并 LRU 淘汰。
+//! 无外部词库时回退内置小词典，保证引擎在缺资源时仍可用。
 
 use crate::{Dictionary, LanguageModel};
 pub use ::rime_dict::RawEntry;
@@ -58,14 +54,16 @@ self_cell!(
 
 /// Prism 构建所用的字母集
 const ALPHABET: &str = "abcdefghijklmnopqrstuvwxyz";
-/// 前缀查询最终结果上限
+/// 前缀查询最终结果上限：候选窗最多展示百级条目，500 足以覆盖跨路径
+/// 合并后的 top-100，同时限制单次返回的内存与排序开销。
 const PREFIX_RESULT_LIMIT: usize = 500;
 /// 前缀查询单次最多枚举的切分路径数（防长句输入组合爆炸）
 const MAX_SEGMENTATION_PATHS: usize = 32;
 /// 前缀查询缓存条目：`(text, score)` 列表
 type PrefixEntries = Vec<(String, i64)>;
 
-/// 首音节前缀缓存中每个音节的词条上限
+/// 首音节前缀缓存中每个音节的词条上限：单音节同音字可达数百，
+/// 缓存 top-100 已覆盖候选窗可见范围，避免缓存随词库规模膨胀。
 const PREFIX1_CACHE_LIMIT: usize = 100;
 
 /// 精确查询缓存默认容量（LRU 自动淘汰最久未使用条目）
@@ -378,7 +376,9 @@ impl RimeDict {
         Self::from_entries(entries).expect("builtin dictionary should compile")
     }
 
-    /// 流式构建语言模型：聚合 text -> total_score
+    /// 构建 Unigram 语言模型：按文本聚合全表词频（词频相同则累加）。
+    ///
+    /// 全表导出较慢，结果经 [`OnceLock`] 缓存，共享实例只构建一次。
     pub fn build_language_model(&self) -> LanguageModel {
         self.lm
             .get_or_init(|| {
@@ -624,10 +624,9 @@ impl Dictionary for RimeDict {
         RimeDict::build_language_model(self)
     }
 
+    /// 精确查询结果只取决于编码与只读词典，故按编码字符串缓存：输入逐键
+    /// 增长时共享前缀命中率高；满载由 LRU 淘汰最久未用条目，热点编码不受影响。
     fn lookup(&self, code: &str) -> Vec<Candidate> {
-        // 精确查询结果只取决于编码与只读词典，按编码字符串缓存；
-        // 输入逐键增长时共享前缀命中率高，避免重复查表。
-        // 缓存满载时 LRU 逐条淘汰最久未使用条目，热点编码不受影响。
         let mut cache = self.lookup_cache.write().unwrap();
         if let Some(cached) = cache.get(code) {
             return cached.clone();
@@ -677,8 +676,8 @@ impl Dictionary for RimeDict {
         for (text, score) in results {
             upsert_max(&mut best, text, score);
         }
-        // 补充精确匹配结果：确保单字候选（如 碳、炭 等低频字）
-        // 不会被多音节词条挤掉（#issue: prefix_lookup 按分数截断时）
+        // 补充精确匹配结果：低频单字（如 碳、炭）分数低，按分数截断时
+        // 会被多音节词条挤掉，这里显式并入精确命中
         for c in &self.lookup(code) {
             upsert_max(&mut best, c.text.clone(), c.score);
         }
@@ -736,9 +735,9 @@ const _: () = {
     assert_send_sync::<RimeDict>();
 };
 
-// ============================================================================
-// 编译管线
-// ============================================================================
+// ------------------------------------------------------------------
+// 编译管线：YAML 解析 → 递归 import → 缺码注音 → 二进制编译与缓存校验
+// ------------------------------------------------------------------
 
 /// 收集词条中的不重复音节（排序，下标即音节 id；与 TableBin 内部排序一致）
 fn collect_syllabary(entries: &[RawEntry]) -> Vec<String> {

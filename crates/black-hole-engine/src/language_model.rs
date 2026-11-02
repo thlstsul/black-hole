@@ -1,3 +1,9 @@
+//! 词语概率模型：Unigram 词频、静态 Bigram 与个人 Bigram 的在线插值。
+//!
+//! 静态模型只读、由词库构建；个人转移计数随上屏增量更新，在概率域插值，
+//! 置信度随前词观测次数增长但封顶，少量误选翻不动词库排序；持久化用 TSV
+//! 原子写入，坏行容错跳过。
+
 use black_hole_shared::Candidate;
 use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
@@ -12,7 +18,9 @@ const MAX_UNIGRAM_ENTRIES: usize = 20000;
 /// 句首标记：个人 Bigram 中句首词的前词
 pub const SENTENCE_START: &str = "<s>";
 
-/// 个人概率里 bigram 部分的权重，其余给个人 unigram
+/// 个人概率里 bigram 部分的权重，其余给个人 unigram。
+///
+/// 前词样本少时二元条件概率噪声大，留 0.2 的 unigram 回退做平滑。
 const USER_LAMBDA: f64 = 0.8;
 
 /// 个人插值置信度 μ = c(v)/(c(v)+K) 里的 K：前词见过 K 次时个人数据与静态模型各占一半。
@@ -245,7 +253,6 @@ impl LanguageModel {
         if total > 0 {
             lm.total_frequency = total as f64;
 
-            // 如果词条数过多，只保留高频词，降低内存占用
             if text_scores.len() > MAX_UNIGRAM_ENTRIES {
                 let mut entries: Vec<(String, i64)> = text_scores.into_iter().collect();
                 entries.sort_by_key(|b| Reverse(b.1));
@@ -274,7 +281,7 @@ impl LanguageModel {
         Self::from_text_scores(total, text_scores)
     }
 
-    /// 获取词语的 Unigram log 概率
+    /// 未登录词回退到 `unknown_word_score` 的启发式分数。
     pub fn score_unigram(&self, word: &str) -> f64 {
         self.unigram
             .get(word)
@@ -291,12 +298,11 @@ impl LanguageModel {
     ///
     /// prev: 前一个词（句子开头用 "<s>"）
     /// curr: 当前词
-    /// word_len: 当前词覆盖的音节数（用于长词奖励）
+    /// word_syllable_len: 当前词覆盖的音节数（用于长词奖励）
     pub fn score_transition(&self, prev: &str, curr: &str, word_syllable_len: usize) -> f64 {
         let base = match self.score_bigram(prev, curr) {
-            // 有 Bigram 观测值，直接使用
             Some(bi) => bi,
-            // 回退到 Unigram + 平滑惩罚
+            // 未观测的转移回退到 Unigram，并施加固定平滑惩罚
             None => self.score_unigram(curr) + self.backoff_weight,
         };
         // 个人 Bigram 在概率域与静态评分插值；无个人数据时原样返回

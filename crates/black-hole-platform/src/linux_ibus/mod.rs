@@ -1,7 +1,8 @@
-//! Linux IBus Engine DBus 服务实现
+//! Linux IBus 引擎：实现 `org.freedesktop.IBus.Engine` D-Bus 接口，处理按键与焦点事件，并把
+//! 候选窗/徽标命令交给 UI 线程。
 //!
-//! 基于 zbus 实现 `org.freedesktop.IBus.Engine` 接口，通过 daemon 提供的
-//! channel 与引擎线程通信处理按键，并通过 `black_hole_ui` 显示候选窗口。
+//! 线程模型：接口方法由 zbus 在 D-Bus 任务线程上调用而非主线程，引擎线程在 daemon 侧；按键
+//! 必须同步等回执（`process_key_event` 要立即返回是否消费），故 Mutex 守卫绝不跨 await 持有。
 
 use black_hole_shared::{
     AutoModeSwitch, EngineCommand, InputContext, InputModeSwitch, KeyEvent, KeyState,
@@ -49,7 +50,8 @@ impl PlatformIme for LinuxIbusIme {
         platform_rx: Receiver<SchemeResult>,
         ui_tx: Sender<UiCommand>,
     ) -> Result<(), PlatformError> {
-        // IBus Engine DBus 服务，通过 daemon 提供的 channel 与引擎线程通信
+        // pollster::block_on：platform 线程就此常驻，直到连接终止；接口方法
+        // 由 zbus 在 D-Bus 任务上派发，不占用这里的调用栈
         pollster::block_on(self.run_async(engine_tx, platform_rx, ui_tx))
             .map_err(|e| PlatformError::Dbus(e.to_string()))?;
 
@@ -161,7 +163,7 @@ impl IbusEngine {
         // 字样不改显隐（跨进程同步不得基于过期光标重显），切换方（必然
         // 持有焦点）用自身光标位置 Show；尚无光标上报时传 None，徽标屏外
         // 停放待光标就位。排在 Reset 回程之后，否则刚显示的徽标立即被
-        // 同序应用的重置隐藏（评审 P2 修复）
+        // 同序应用的重置隐藏
         let context = self.caret_reported.load(Ordering::Relaxed).then(|| {
             // 只携带光标三元组：完整 InputContext 的 preceding_text（周围
             // 文本缓存）对 UI 无用，整体 clone 徒增 IPC 载荷
@@ -226,8 +228,10 @@ impl IbusEngine {
 
 #[interface(name = "org.freedesktop.IBus.Engine")]
 impl IbusEngine {
-    /// 处理按键事件
-    /// 返回 true 表示按键被消费，false 表示转发给应用
+    /// 处理按键事件。
+    ///
+    /// 返回 true 表示按键被消费，false 表示转发给应用；IBus 要求同步返回，
+    /// 所以这里阻塞等待引擎回执。
     async fn process_key_event(&self, keyval: u32, _keycode: u32, state: u32) -> bool {
         const CONTROL_MASK: u32 = 1 << 2;
         // XK_Control_L / XK_Control_R
@@ -267,7 +271,6 @@ impl IbusEngine {
             return false;
         };
 
-        // 发送 Key 命令到引擎线程
         if locked(&self.engine_tx)
             .send(EngineCommand::Key(key))
             .is_err()
@@ -275,7 +278,8 @@ impl IbusEngine {
             return false;
         }
 
-        // 从引擎线程接收处理结果
+        // 阻塞等回执：引擎线程在 daemon 侧，而 IBus 要求本方法同步返回消费
+        // 与否，无法改成"发送后就不管"；通道断开时按未消费处理，把按键交回应用
         let result = match locked(&self.platform_rx).recv() {
             Ok(r) => r,
             Err(_) => return false,
@@ -659,16 +663,14 @@ fn convert_keyval(keyval: u32, state: u32) -> Option<KeyEvent> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// IBus 属性序列化（与 libibus 的 GVariant 格式逐字段一致）
-//
-// libibus 将 IBusSerializable 序列化为 tuple：首元素为类型名（如
-// "IBusProperty"），随后是 attachments（a{sv}，恒为空），再按各子类
-// 定义顺序追加字段。RegisterProperties / UpdateProperty 信号参数均为
-// 包裹该 tuple 的 variant（见 ibus 源码 ibusserializable.c /
-// ibusproperty.c / ibustext.c / ibusattrlist.c / ibusproplist.c /
-// ibusengine.c）。
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
+// IBus 属性序列化：与 libibus 的 GVariant 格式逐字段一致——libibus 将
+// IBusSerializable 序列化为 tuple：首元素为类型名（如 "IBusProperty"），
+// 随后是 attachments（a{sv}，恒为空），再按各子类定义顺序追加字段；
+// RegisterProperties / UpdateProperty 信号参数均为包裹该 tuple 的 variant
+// （见 ibus 源码 ibusserializable.c / ibusproperty.c / ibustext.c /
+// ibusattrlist.c / ibusproplist.c / ibusengine.c）。
+// ------------------------------------------------------------------
 
 /// IBus 属性类型/状态常量（见 ibus 源码 ibustypes.h）
 const PROP_TYPE_NORMAL: u32 = 0;

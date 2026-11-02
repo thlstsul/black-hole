@@ -1,3 +1,9 @@
+//! 小鹤双拼输入方案：把 ShuangpinCodec 翻译出的全拼音节拼成音节图，叠加解码、
+//! 前缀、pending 前缀与用户词典四层候选后排序，并负责上屏学习与 Bigram 落盘。
+//!
+//! 末音节未输完（pending 非空）时解码结果一律算作"组合"，有效音节数 +1 让
+//! 双字词获得字数对齐优先。双拼与全拼共用同一 user_bigram.txt，学习成果互认。
+
 use crate::scheme_helpers;
 use crate::scheme_helpers::ComposeState;
 use crate::user_learning::UserLearning;
@@ -16,6 +22,9 @@ use std::time::{Duration, Instant};
 use tracing::debug;
 
 /// 小鹤双拼输入方案
+///
+/// 不变量：`cached_version == input_version` 时 `learning.last_decoded` 才描述当前
+/// 编码，上屏学习据此选择"按解码产物逐词学"还是"按精确编码学"。
 pub struct ShuangpinScheme {
     codec: ShuangpinCodec,
     dictionary: Box<dyn Dictionary>,
@@ -41,10 +50,10 @@ impl Default for ShuangpinScheme {
 }
 
 impl ShuangpinScheme {
+    /// 与拼音方案保持一致：构建语言模型并接入个人 Bigram（含落盘）。
+    /// 两方案共用同一 `user_bigram.txt`（音节图均为全拼，词对语义一致），
+    /// 共享学习成果。
     pub fn new() -> Self {
-        // 与拼音方案保持一致：构建语言模型并接入个人 Bigram（含落盘）。
-        // 两方案共用同一 user_bigram.txt（音节图均为全拼，词对语义一致），
-        // 共享学习成果。
         Self::with_dictionary(
             Box::new(RimeDict::from_builtin()),
             default_user_dict_dir().join("user_bigram.txt"),
@@ -97,12 +106,14 @@ impl ShuangpinScheme {
     }
 
     fn current_candidates(&mut self) -> Vec<Candidate> {
+        // 各层耗时最终汇总成一条 debug 日志，用于定位候选生成的性能回归
         let started = Instant::now();
         let full_code = self.codec.full_code();
         let spaced_code = self.codec.spaced_code();
         let has_pending = self.codec.has_pending();
 
         let input_code = self.codec.code().to_string();
+        // 按键串未变即视为同一轮查询：导航、选词不改按键串，直接复用上次候选
         if let Some((cached_code, cached_candidates)) = &self.last_query
             && cached_code == &input_code
         {
@@ -119,10 +130,11 @@ impl ShuangpinScheme {
         let pending_prefix_elapsed = self.pending_prefix_layer(&mut acc);
         let userdb_elapsed = self.user_dict_layer(&spaced_code, &mut acc);
 
-        // === 排序 ===
-        // 当刚好完整切分时，字数等于音节数的候选优先。
-        // 有 pending 时（如 "uuy" 的 'y'→下一字声母），有效音节数含 pending 音节，
-        // 使双字词获得字数匹配优先。且此时跳过 ranker（ranker 按分数排序会打乱层序）。
+        // ------------------------------------------------------------------
+        // 排序：分层排序必须在四层候选都填充后统一执行；有 pending 时（如 "uuy"
+        // 的 'y' 是下一字声母）有效音节数 +1，让双字词获得字数对齐优先，并跳过
+        // ranker——ranker 按分数重排会把层序打乱。
+        // ------------------------------------------------------------------
         let t = Instant::now();
         let syllable_count = spaced_code.split_whitespace().count();
         let is_fully_segmented =
@@ -278,6 +290,8 @@ impl ShuangpinScheme {
     }
 
     /// 重置输入编码与 UI 状态，但不触碰补全/英文缓冲等跨合成状态。
+    ///
+    /// `last_decoded` 必须一并清空：编码已重置，陈旧解码产物不能继续用于上屏学习。
     fn reset_codec_state(&mut self) {
         self.codec.reset();
         self.compose.expanded = false;
@@ -427,7 +441,6 @@ mod tests {
         .unwrap()
     }
 
-    /// 构造带光标前文的上下文
     fn ctx_with_preceding(text: &str) -> InputContext {
         InputContext {
             preceding_text: Some(text.to_string()),
@@ -900,8 +913,7 @@ mod tests {
         );
     }
 
-    /// 双拼整句解码评分生效：LM 接线后整句路径可用（输入 ul go → yu gou 之类
-    /// 全拼音节图可解码），且 last_decoded 缓存路由学习
+    /// 双拼整句解码评分生效：LM 接线后整句路径可用，且 last_decoded 能路由到逐词学习
     #[test]
     fn test_shuangpin_lm_decode_and_sentence_learn() {
         // 全拼词条：shu(书/输) fa(法/发) -> shufa 组合候选
@@ -1059,7 +1071,7 @@ mod tests {
         );
     }
 
-    /// 双拼 Bigram 持久化：落盘后新实例恢复（发现 1 回归测试）
+    /// 双拼 Bigram 持久化：落盘后新实例能恢复跨句转移（防双拼方案漏接落盘路径）
     #[test]
     fn test_shuangpin_bigram_persists_across_restart() {
         let dict = build_dict(&[("shu", "书", 80), ("fa", "法", 60)]);

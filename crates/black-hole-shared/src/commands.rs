@@ -1,3 +1,7 @@
+//! 引擎、daemon 与 UI 之间的 IPC 命令协议。
+//!
+//! 命令经序列化跨进程/跨线程传递，注释重点写清各命令的时序约定与
+//! 降级语义（旧版本发送方、乱序到达），这些约定无法从字段本身看出。
 use serde::{Deserialize, Serialize};
 
 use crate::candidate::{Candidate, CompletionHint, InputContext, SchemeId};

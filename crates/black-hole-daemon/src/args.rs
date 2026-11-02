@@ -1,3 +1,8 @@
+//! 守护进程命令行参数定义与解析。
+//!
+//! `--settings-panel` 是内部约定：由 daemon 以独立进程方式唤起设置面板，
+//! 因此对用户隐藏；其余参数供手动调试与部署定制使用。
+
 use black_hole_shared::SchemeId;
 use clap::Parser;
 
@@ -5,11 +10,11 @@ use clap::Parser;
 #[derive(Debug, Clone, Parser)]
 #[command(version, about = "Black-Hole IME - 跨平台中文输入法守护进程")]
 pub struct DaemonArgs {
-    /// 外部词典文件路径
+    /// 外部词典文件路径；缺省时回退到 exe 同级 `dicts/rime_ice.dict.yaml`
     #[arg(short = 'd', long = "dict", value_name = "PATH")]
     pub dict_path: Option<String>,
 
-    /// 强制指定的输入方案 (pinyin / shuangpin)
+    /// 强制指定的输入方案（pinyin / shuangpin）
     #[arg(short = 's', long = "scheme", value_name = "SCHEME", value_parser = parse_scheme)]
     pub scheme: Option<SchemeId>,
 

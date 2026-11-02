@@ -1,3 +1,9 @@
+//! 引擎核心 crate：定义 InputScheme、Codec、Dictionary 等顶层 trait，
+//! 并实现按键归一化与命令分发的 Engine。
+//!
+//! 方案差异（拼音/双拼）收敛到 trait 实现与共享 helper，Engine 不感知具体方案；
+//! 用户自定义绑定在进入方案前统一映射为标准键名，使热更新对各方案透明。
+
 pub mod builder;
 pub mod graph_decoder;
 pub mod language_model;
@@ -76,12 +82,10 @@ pub trait Dictionary: Send {
     fn prefix_lookup(&self, code: &str) -> Vec<Candidate>;
     /// 音节匹配查询（支持空格分隔的音节模式匹配）
     fn syllable_match(&self, pattern: &str) -> Vec<Candidate> {
-        // 默认实现：使用前缀匹配
         self.prefix_lookup(pattern)
     }
     /// 模糊匹配查询（支持通配符）
     fn fuzzy_match(&self, _pattern: &str) -> Vec<Candidate> {
-        // 默认实现：返回空，子类可覆盖
         Vec::new()
     }
     /// 从词典构建语言模型（整句解码评分用；默认返回空模型）
@@ -129,7 +133,7 @@ pub fn sort_candidates(
     });
 }
 
-/// 引擎核心,持有当前方案、词典、排序器
+/// 引擎核心：持有当前方案、方案注册表与用户按键绑定
 pub struct Engine {
     scheme: Box<dyn InputScheme>,
     registry: SchemeRegistry,

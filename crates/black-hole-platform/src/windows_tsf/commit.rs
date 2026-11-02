@@ -1,3 +1,9 @@
+//! 把引擎返回的 `SchemeResult` 落到 TSF 文档与候选窗：合成、上屏、取消与光标收尾。
+//!
+//! 文档写入都在调用方已进入的编辑会话（`ec`）内进行——TSF 禁止会话外改文档；
+//! 写入后必须显式重设选区，否则部分文本存储（如记事本的 RichEdit）不跟踪早先
+//! 设置的选区端点，光标会停在新文本之前。收尾还要反注册 layout sink 并补报光标。
+
 use super::caret::{get_candidate_position, report_caret_after_composition_end};
 use super::service::BlackHoleTextService;
 use super::{ServiceInner, lock_service, safe_com, send_ui_command_inner, unadvise_sink_pair};
@@ -34,7 +40,7 @@ fn set_caret_to_range_end(ec: u32, ctx: &ITfContext, range: &ITfRange) {
     let _ = unsafe { mem::ManuallyDrop::take(&mut sel.range) };
 }
 
-/// Apply the engine result to TSF and the UI.
+/// 把引擎结果应用到 TSF 文档与候选窗；必须在调用方已进入的编辑会话（`ec`）内调用。
 pub(crate) fn apply_result(
     inner_arc: Arc<Mutex<ServiceInner>>,
     ec: u32,
@@ -87,7 +93,7 @@ pub(crate) fn apply_result(
                     // 幂等挂载（补偿式）：仅当已注册 sink 属于同一 context 时跳过；
                     // 属于其它 context（前一文档残留）时先反注册旧配对再挂载——
                     // cookie 与 context 绑定，直接跳过会让新 context 收不到
-                    // TF_LC_CHANGE、光标跟踪静默失效（评审 P3 修复）。
+                    // TF_LC_CHANGE、光标跟踪静默失效。
                     // 反注册打回"判定时捕获的精确 (context, cookie)"而非
                     // 当前存储值：即便 readvise_layout_sink 在判定与卸载
                     // 之间已为聚焦 context 换挂新 sink，卸载的也只是旧
@@ -293,9 +299,9 @@ pub(crate) fn apply_result(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Cancel composition edit session
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
+// 合成收尾编辑会话：上屏（保留文本）与取消（清空文本）
+// ------------------------------------------------------------------
 
 /// 结束进行中的 composition，但保留已输入文本（相当于上屏），
 /// 用于切换到英文模式时保留输入框中的内容。
@@ -323,7 +329,6 @@ impl CommitCompositionEditSession_Impl {
                     return Ok(());
                 };
                 let range = unsafe { comp.GetRange()? };
-                // 保留当前文本，仅结束 composition（相当于上屏）
                 let _ = unsafe { comp.EndComposition(ec) };
 
                 let Ok(collapsed) = (unsafe { range.Clone() }) else {
@@ -354,6 +359,10 @@ impl CommitCompositionEditSession_Impl {
     }
 }
 
+/// 取消进行中的 composition 并清空已输入文本（Esc / 失焦路径）。
+///
+/// 与 [`CommitCompositionEditSession`] 的差别是丢弃编码而非保留上屏；
+/// 两者收尾步骤相同（结束合成、反注册 layout sink、补报光标）。
 #[implement(ITfEditSession)]
 pub(crate) struct CancelCompositionEditSession {
     pub(crate) inner_arc: Arc<Mutex<ServiceInner>>,

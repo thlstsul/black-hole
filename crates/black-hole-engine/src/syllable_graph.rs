@@ -1,9 +1,11 @@
+//! 音节切分 DAG：把同一串拼音的多种合法切分合并成一张按字节位置索引的图。
+//!
+//! 节点是字节偏移、边是「起点 → 终点 + 音节」，不同切分因此共享公共前缀；
+//! 解码时按位置遍历就能枚举全部切分，无需为每条路径保存完整拷贝。
+
 use rustc_hash::FxHashSet;
 
-/// 音节切分有向无环图（DAG）
-///
-/// 将连续的拼音字符串（如 "zhongguoren"）的所有合法切分路径，
-/// 合并为一个统一的图结构。节点为字节位置，边代表一个合法音节跨度。
+/// 按字节位置索引的音节切分有向无环图（DAG）
 #[derive(Debug, Clone)]
 pub struct SyllableGraph {
     /// edges[i] 表示从字节位置 i 出发的所有 (end_pos, syllable) 边
@@ -13,10 +15,7 @@ pub struct SyllableGraph {
 }
 
 impl SyllableGraph {
-    /// 从多种切分结果构建音节图
-    ///
-    /// 遍历所有切分路径，将每条路径上的每个音节映射为图中的一条边，
-    /// 最终合并去重，形成完整的 DAG。
+    /// 从多种切分结果构建音节图（合并去重，形成完整 DAG）
     pub fn from_segmentations(segmentations: &[Vec<String>]) -> Self {
         if segmentations.is_empty() {
             return Self {
@@ -53,19 +52,17 @@ impl SyllableGraph {
         Self::from_segmentations(&[syllables.to_vec()])
     }
 
-    /// 获取从指定字节位置出发的所有边
     pub fn edges_from(&self, pos: usize) -> &[(usize, String)] {
         self.edges.get(pos).map_or(&[], Vec::as_slice)
     }
 
-    /// 输入字符串的总字节长度
     pub fn total_len(&self) -> usize {
         self.total_len
     }
 
-    /// 查找从指定位置到总终点的第一条有效路径上的音节列表
+    /// 返回从 `start` 到终点的任意一条有效路径，无路径时返回 `None`。
     ///
-    /// 使用 DFS 快速返回第一条能到达 `total_len` 的路径。
+    /// DFS 命中即返回：调用方只需一条可用于增量补全的切分，不要求最优。
     pub fn find_path_from(&self, start: usize) -> Option<Vec<String>> {
         if start > self.total_len {
             return None;

@@ -1,8 +1,8 @@
-//! 用户词典：基于 rime-dict `UserDb` 的词频存储（`.userdb.txt` 格式，与 librime 互通）。
+//! 用户词典：基于 rime-dict `UserDb` 的词频存储，与 librime 的 `.userdb.txt` 互通。
 //!
-//! 每个输入方案一个 UserDb 实例，持久化到用户数据目录：
-//! - Windows: `%APPDATA%/black-hole/{scheme}.userdb.txt`
-//! - Linux/macOS: `~/.local/share/black-hole/{scheme}.userdb.txt`
+//! 每个方案一份快照，放在平台数据目录（Windows `%APPDATA%/black-hole`，
+//! Linux/macOS `~/.local/share/black-hole`）；上屏写盘走防抖合并，
+//! 避免 UI 线程每次上屏都同步重写全量文件。
 
 use black_hole_shared::{Candidate, SchemeId};
 use dirs::data_dir;
@@ -30,20 +30,17 @@ pub fn init_global_user_dict(dir: impl AsRef<Path>) -> io::Result<()> {
     Ok(())
 }
 
-/// 获取全局用户词典实例
 pub fn global_user_dict() -> Option<Arc<Mutex<UserDictionary>>> {
     GLOBAL_USER_DICT.get().cloned()
 }
 
-/// 获取默认用户数据目录
-/// - Windows: `%APPDATA%/black-hole`
-/// - Linux/macOS: `~/.local/share/black-hole`
+/// 平台用户数据目录：用户词典、个人 Bigram 与解析缓存都放在其下
 pub fn default_user_dict_dir() -> PathBuf {
     let base = data_dir().unwrap_or_else(|| PathBuf::from("."));
     base.join("black-hole")
 }
 
-/// 方案对应的 `.userdb.txt` 文件名
+/// 方案对应的 `.userdb.txt` 文件名（与 librime 的命名保持一致）
 fn userdb_file_name(scheme: SchemeId) -> &'static str {
     match scheme {
         SchemeId::Pinyin => "pinyin.userdb.txt",
@@ -51,7 +48,7 @@ fn userdb_file_name(scheme: SchemeId) -> &'static str {
     }
 }
 
-/// 用户词典：基于 rime-dict `UserDb` 的词频存储
+/// 用户词典：持有两个方案各自的 `UserDb` 与按编码建好的候选索引
 pub struct UserDictionary {
     pinyin: UserDb,
     shuangpin: UserDb,
@@ -134,7 +131,7 @@ impl UserDictionary {
         self.index.insert(scheme, by_code);
     }
 
-    /// 将指定方案的用户词频写回磁盘（写穿透）
+    /// 将指定方案的全量快照覆盖写入磁盘（仅防抖到期或 `flush` 时调用）
     fn save(&self, scheme: SchemeId) {
         let Some(ref dir) = self.dir else { return };
         let path = dir.join(userdb_file_name(scheme));
@@ -236,7 +233,7 @@ mod tests {
             dict.record_commit(SchemeId::Pinyin, "ni hao", "你好");
             dict.record_commit(SchemeId::Pinyin, "ni hao", "你好");
             dict.record_commit(SchemeId::Shuangpin, "wo", "我");
-            // 落盘已改为防抖合并写，校验前先强制写盘
+            // 上屏落盘是防抖合并写，断言前必须 flush 强制写盘
             dict.flush();
         }
 

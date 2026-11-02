@@ -1,13 +1,9 @@
-//! Windows TSF (Text Services Framework) COM server implementation
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
+//! Windows TSF COM server：以 `cdylib` 导出 COM 入口、作为进程内文本服务
+//! （TIP）载入每个宿主进程；本模块承载共享状态与 IPC 服务端，其余分流至子模块。
 //!
-//! This module implements a full in-process TSF text input processor (TIP).
-//! When built as a `cdylib`, the resulting DLL exports the required COM entry
-//! points (`DllGetClassObject`, `DllCanUnloadNow`, `DllRegisterServer`,
-//! `DllUnregisterServer`) so Windows can load the IME into every application
-//! process.
-//!
-//! Reference: Microsoft SampleIME project.
+//! 平台约束：TSF 回调持内部锁运行，COM 调用不得在持有 `ServiceInner` 锁时进行
+//! （锁序倒置死锁）；`extern "system"` 回调不允许 unwind，panic 必须就地捕获。
 
 use crate::ipc::{
     IPC_PIPE_NAME, IpcListener, IpcRequest, IpcResponse, IpcStream, read_request, send_request_buf,
@@ -47,11 +43,11 @@ pub(crate) mod langbar;
 pub(crate) mod registry;
 pub(crate) mod service;
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
+// 常量
+// ------------------------------------------------------------------
 
-/// COM class ID for the Black-Hole text service.
+/// 本 TIP 的 COM class ID：注册表与类工厂按此 ID 定位本 DLL。
 pub(crate) const CLSID_BLACKHOLE_TIP: GUID = GUID::from_values(
     0xA1B2C3D4,
     0xE5F6,
@@ -59,7 +55,7 @@ pub(crate) const CLSID_BLACKHOLE_TIP: GUID = GUID::from_values(
     [0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF],
 );
 
-/// Language-profile GUID for the Black-Hole text service.
+/// 语言栏 profile 的 GUID：注册时与 CLSID 一起写入，注销时据此精确删除。
 pub(crate) const GUID_PROFILE_BLACKHOLE: GUID = GUID::from_values(
     0xB2C3D4E5,
     0xF678,
@@ -67,7 +63,8 @@ pub(crate) const GUID_PROFILE_BLACKHOLE: GUID = GUID::from_values(
     [0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF, 0x01],
 );
 
-/// CLSID for the TSF `ITfInputProcessorProfiles` COM object.
+/// TSF `ITfInputProcessorProfiles` 的 CLSID（注册/注销 profile 时
+/// `CoCreateInstance` 使用）。
 pub(crate) const CLSID_TF_INPUTPROCESSORPROFILES: GUID = GUID::from_values(
     0x33C53A50,
     0xF456,
@@ -75,19 +72,19 @@ pub(crate) const CLSID_TF_INPUTPROCESSORPROFILES: GUID = GUID::from_values(
     [0xB0, 0x49, 0x85, 0xFD, 0x64, 0x3E, 0xCF, 0xED],
 );
 
-/// Human-readable name stored in the registry.
+/// 写入注册表的可读名称（输入法列表与语言栏显示用）。
 pub(crate) const TIP_DISPLAY_NAME: PCWSTR = w!("Black-Hole IME");
 pub(crate) const TIP_PROFILE_NAME: PCWSTR = w!("Black-Hole");
 
-/// Thread-safe global DLL instance handle (stored as usize for Send+Sync).
+/// DLL 模块句柄的全局存放（存为 usize 以满足 static 的 `Sync` 要求）。
 pub(crate) static DLL_INSTANCE: AtomicUsize = AtomicUsize::new(0);
 
-/// Global COM object reference count (used by `DllCanUnloadNow`).
+/// 存活的 COM 对象计数，`DllCanUnloadNow` 据此决定能否卸载本 DLL。
 pub(crate) static GLOBAL_REF_COUNT: Mutex<u32> = Mutex::new(0);
 
-// ---------------------------------------------------------------------------
-// DLL reference counting helpers
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
+// DLL 引用计数
+// ------------------------------------------------------------------
 
 /// COM 回调 panic 防护：捕获 panic 并转为 COM 错误码，避免 unwind 跨越
 /// FFI 边界导致进程 abort（退出码 0xc0000409，无 WER 记录、无日志）。
@@ -115,10 +112,12 @@ pub(crate) fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// COM 对象/类厂存活计数 +1，`DllCanUnloadNow` 靠它判断能否卸载本 DLL。
 pub(crate) fn dll_add_ref() {
     *locked(&GLOBAL_REF_COUNT) += 1;
 }
 
+/// 与 [`dll_add_ref`] 配对的计数归还；只有计数回到 0，COM 才可能卸载本 DLL。
 pub(crate) fn dll_release() {
     *locked(&GLOBAL_REF_COUNT) -= 1;
 }
@@ -183,12 +182,12 @@ pub(crate) fn get_dll_instance() -> Option<HINSTANCE> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Internal service state (shared between COM threads)
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
+// COM 线程间共享的服务状态
+// ------------------------------------------------------------------
 
-/// IPC connection wrapper to avoid allocating on every key press.
-/// `resp_buf`/`send_buf` 为帧载荷复用缓冲（读写热路径零分配）。
+/// 与 daemon 的 IPC 连接及其复用缓冲：`resp_buf`/`send_buf` 为帧载荷缓冲，
+/// 避免每次按键都重新分配（读写热路径零分配）。
 pub(crate) struct IpcConnection {
     pub(crate) writer: IpcStream,
     pub(crate) reader: IpcStream,
@@ -197,7 +196,7 @@ pub(crate) struct IpcConnection {
 }
 
 pub(crate) struct ServiceInner {
-    /// IPC connection to the daemon (out-of-process mode).
+    /// 与 daemon 的 IPC 连接；None 表示未连接（引擎在 daemon 进程内）。
     pub(crate) ipc_conn: Option<IpcConnection>,
     /// 上次尝试重连的时间戳，用于限制重连频率（daemon 不可用时避免不断重连）。
     pub(crate) last_reconnect_attempt: Option<Instant>,
@@ -205,36 +204,37 @@ pub(crate) struct ServiceInner {
     /// （SetInputMode* 仅同步字样不改显隐，不改标志）。供英文直输 Hide
     /// 的源侧去重（已隐藏时逐键发 Hide 是纯 IPC 开销）
     pub(crate) indicator_visible: bool,
-    /// Cached thread manager (set on Activate).
+    /// Activate 时缓存的 thread manager，Deactivate 时清空。
     pub(crate) thread_mgr: Option<ITfThreadMgr>,
-    /// TSF client ID.
+    /// Activate 传入的 TSF client ID：请求编辑会话、写 compartment 都要用。
     pub(crate) client_id: u32,
-    /// Current context.
+    /// 当前聚焦 context；按键路径无条件刷新，见 OnKeyDown 的刷新说明。
     pub(crate) context: Option<ITfContext>,
-    /// Active composition object.
+    /// 进行中的合成对象；合成结束或被应用终止时置 None。
     pub(crate) composition: Option<ITfComposition>,
-    /// Whether the service is currently active.
+    /// Activate/Deactivate 维护的服务活跃标志。
     pub(crate) active: bool,
-    /// Cached key event from OnTestKeyDown so OnKeyDown can reuse it.
+    /// OnTestKeyDown 命中拦截时缓存的按键，OnKeyDown 复用同一转换结果——
+    /// 避免逐键重复转换，也保证两个回调对同一按键的判定一致。
     pub(crate) last_key_event: Option<(WPARAM, LPARAM, KeyEvent)>,
-    /// Last known caret position for fallback when GetTextExt fails.
+    /// 布局事件缓存的最近光标位置（TSF 坐标），实时光标取不到时兜底；
+    /// 合成结束与焦点切换时作废。
     pub(crate) last_caret_pos: Option<(i32, i32, i32)>,
-    /// Layout sink registration：ITfTextLayoutSink 的 (所属 context, cookie) 配对。
-    /// 配对存储保证 UnadviseSink 打到当初 AdviseSink 的同一 context 的
-    /// ITfSource 上——cookie 跨 context 无效，错配会泄漏 sink 并持续派发
-    /// 布局事件（评审 P1 修复）。
+    /// Layout sink 注册记录：(所属 context, cookie) 配对存储，保证
+    /// UnadviseSink 打到当初 AdviseSink 的同一 context 的 ITfSource 上——
+    /// cookie 跨 context 无效，错配会泄漏 sink 并持续派发布局事件。
     pub(crate) layout_sink: Option<(ITfContext, u32)>,
-    /// Cookie returned by ITfSource::AdviseSink for ITfThreadMgrEventSink.
+    /// ITfThreadMgrEventSink 的 AdviseSink cookie，Deactivate 时据此反注册。
     pub(crate) thread_mgr_event_sink_cookie: Option<u32>,
-    /// Language bar item interface, kept for removal on deactivation.
+    /// 语言栏项接口，保留到 Deactivate 时 RemoveItem。
     pub(crate) langbar_item: Option<ITfLangBarItem>,
-    /// Sink installed by the language bar manager via ITfSource::AdviseSink.
+    /// 语言栏管理器装入的 item sink，模式切换后用它 OnUpdate 刷新图标。
     pub(crate) langbar_item_sink: Option<ITfLangBarItemSink>,
-    /// Cookie returned for the language bar item sink.
+    /// 语言栏项 sink 的 cookie（管理器在 Activate 时写入，Deactivate 清零）。
     pub(crate) langbar_item_sink_cookie: u32,
-    /// Current input scheme tracked by the language bar menu.
+    /// 语言栏菜单显示与勾选所用的当前方案（由 daemon GetSettings 同步）。
     pub(crate) current_scheme: SchemeId,
-    /// Current theme tracked by the language bar menu.
+    /// 语言栏菜单显示与勾选所用的当前主题（由 daemon GetSettings 同步）。
     pub(crate) current_theme: Theme,
     /// 中英文模式切换状态机（模式本体按实例维护；Ctrl 手势的 pending
     /// 状态是进程级的，见 [`CTRL_GESTURE`]）。
@@ -340,9 +340,9 @@ pub(crate) fn no_active_composition(composition: &Option<ITfComposition>) -> boo
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 // 进程级 Ctrl 切换手势状态
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 
 /// "按下 Ctrl 标记候选、松开单独 Ctrl 切换"手势的 pending 状态，**进程级
 /// 共享**（钩子路径与 TSF 按键路径消费同一份）。
@@ -385,14 +385,14 @@ pub(crate) fn gesture_consume_release() -> bool {
         .unwrap_or(false)
 }
 
-// TSF COM server runs in a single-threaded apartment (STA); all fields are
-// accessed from the same thread in practice.
+// TSF COM server 运行在 STA；实际上所有字段都在同一线程访问。
+// （标记 Send/Sync 是为跨线程的 Arc 共享：钩子/IPC 线程仅经 lock_service 触达。）
 unsafe impl Send for ServiceInner {}
 unsafe impl Sync for ServiceInner {}
 
-// ---------------------------------------------------------------------------
-// Shared helpers
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
+// 共享辅助函数
+// ------------------------------------------------------------------
 
 /// 重连最小间隔：daemon 不可用时限制重连频率，避免不断重连、刷日志。
 const RECONNECT_MIN_INTERVAL: Duration = Duration::from_millis(1000);
@@ -459,7 +459,7 @@ pub(crate) fn try_reconnect_ipc(inner_arc: &Arc<Mutex<ServiceInner>>) -> bool {
     }
 }
 
-/// Send a UI command to the daemon via IPC (free function for use outside impl).
+/// 经 IPC 向 daemon 发送 UI 命令（自由函数版，供 impl 之外的路径使用）。
 /// 连接缺失或已断开时自动重连后再发送,失败记录日志,不再静默丢弃。
 pub(crate) fn send_ui_command_inner(inner_arc: &Arc<Mutex<ServiceInner>>, cmd: UiCommand) {
     // 源侧徽标可见性维护：仅 Show/Hide 两个变体涉及标志（取锁），其余
@@ -526,9 +526,9 @@ pub(crate) fn send_ui_command_inner(inner_arc: &Arc<Mutex<ServiceInner>>, cmd: U
     }
 }
 
-// ---------------------------------------------------------------------------
-// PlatformIme implementation (used by the daemon / test harness)
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
+// PlatformIme 实现（daemon 端 IPC 服务）
+// ------------------------------------------------------------------
 
 pub struct WindowsTsfIme {
     /// 运行时方案/主题/中英模式/自动切换开关状态，daemon 每次切换时同步更新
@@ -611,13 +611,9 @@ impl PlatformIme for WindowsTsfIme {
     }
 }
 
-// 评审历史（第十轮 P1×3 撤销）：此处曾有"Show 前台进程校验+重试"与
-// "单调 pipe_id 认领（claim_focus）"两层仲裁，实测引入三类回归——①
-// 同连接后续 Show 被 `>=` 拒绝吞掉；②连接断开与重试线程竞态永久占用
-// 聚焦标记；③pipe_id 只反映连接建立顺序、不代表焦点新近度，单调拒绝会
-// 冻结切回旧连接的徽标与候选窗光标跟踪。最终语义见 handle_ipc_client
-// 的 Show 分支注释：Show 即焦点认领（最后 Show 胜出），Hide/UpdatePosition
-// 按聚焦连接过滤
+// 焦点仲裁：Show 即焦点认领（最后 Show 胜出），Hide/UpdatePosition 按聚焦
+// 连接过滤（见 handle_ipc_client 的 Show 分支）。不要改用 pipe_id 单调认领：
+// 它只反映连接建立顺序、不代表焦点新近度，会冻结切回旧连接的徽标与光标跟踪。
 
 /// 处理单个 TSF DLL 连接：按帧协议循环读取请求并分发。
 ///
@@ -700,7 +696,7 @@ fn handle_ipc_client(
         match request {
             IpcRequest::KeyEvent { key, context } => {
                 // 合并请求：先应用按键附带的上下文（整句补全），再处理按键，
-                // 单次往返完成原先 SetContext + KeyEvent 两次写。
+                // 上下文与按键共用一次往返。
                 if let Some(ctx) = context {
                     let _ = engine_tx.send(EngineCommand::SetContext(ctx));
                 }
@@ -731,7 +727,7 @@ fn handle_ipc_client(
                 //
                 // 焦点失效/英文直输 Hide 与光标位置更新仅聚焦连接转发：
                 // 旧窗口（已失焦）迟到的同类命令会隐藏/移走用户正输入窗口
-                // 的徽标——这正是仲裁要防的乱序（评审 P2 修复）
+                // 的徽标——这正是仲裁要防的乱序
                 match &ui_cmd {
                     UiCommand::ShowModeIndicator { .. } => {
                         focus_pipe_id.store(pipe_id, Ordering::Release);

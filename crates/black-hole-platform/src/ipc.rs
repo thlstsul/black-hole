@@ -1,9 +1,8 @@
-//! 输入法进程间通信（IPC）协议
+//! Windows TSF DLL 与 daemon 之间的进程间通信协议及 Named Pipe 传输层。
 //!
-//! 用于 Windows TSF DLL 与 daemon 之间的跨进程通信。
-//! 基于 Named Pipe（`\\.\pipe\...`）+ 4 字节长度前缀 + MessagePack 帧序列化：
-//! 无端口占用/防火墙问题，访问控制由 Windows 对象权限（仅限当前用户 SID 的
-//! DACL）保证。协议内容与旧 TCP 版本一致。
+//! 帧格式 = 4 字节小端长度前缀 + MessagePack 载荷；管道为双工字节模式，DACL 仅
+//! 含当前用户 SID。读帧阻塞至整帧到达、单帧上限 64 KiB；管道实例随 daemon 进程
+//! 消亡，daemon 重启后客户端必须重新 `connect`（旧流读写失败，不会自愈重连）。
 
 use black_hole_shared::{
     Candidate, InputContext, KeyEvent, SchemeId, SchemeResult, Theme, UiCommand,
@@ -150,8 +149,8 @@ impl From<IpcResponse> for SchemeResult {
             },
             IpcResponse::Cancelled => SchemeResult::Cancelled,
             IpcResponse::Ignored => SchemeResult::Ignored,
-            // Settings is only handled directly in sync_settings_from_daemon,
-            // never converted to SchemeResult.
+            // Settings 由 sync_settings_from_daemon 直接消费、从不转成
+            // SchemeResult，故这里是不可达分支。
             IpcResponse::Settings { .. } => {
                 unreachable!("IpcResponse::Settings should not be converted to SchemeResult")
             }
@@ -163,9 +162,9 @@ impl From<IpcResponse> for SchemeResult {
 /// 长度字段被破坏时 read_exact 尝试分配超大缓冲）。
 pub(crate) const MAX_FRAME_SIZE: u32 = 64 * 1024;
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 // 帧协议：4 字节小端长度前缀 + MessagePack 载荷
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 
 /// 读取一帧。`buf` 由调用方复用（热路径避免每键重新分配），
 /// 返回的切片在下次调用前有效。
@@ -228,7 +227,7 @@ pub fn send_response_buf<W: Write>(
 /// IPC 通信辅助函数：读取请求（daemon 端用）。`buf` 复用避免每请求分配。
 pub fn read_request<R: Read>(reader: &mut R, buf: &mut Vec<u8>) -> Result<IpcRequest, io::Error> {
     let payload = read_frame(reader, buf)?;
-    // to_vec 产出的数据自带完整边界，&[u8] 切片解码即可
+    // payload 借用自 buf：下一次 read_frame 会覆盖它，解码必须在此之前完成
     let request: IpcRequest =
         from_slice(payload).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(request)
@@ -242,11 +241,12 @@ pub fn read_response<R: Read>(reader: &mut R, buf: &mut Vec<u8>) -> Result<IpcRe
     Ok(response)
 }
 
-// ---------------------------------------------------------------------------
-// Named Pipe 传输层（替代原 TCP localhost socket）
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
+// Named Pipe 传输层：每个客户端连接独占一个管道实例
+// ------------------------------------------------------------------
 
-/// Daemon 端 Named Pipe 路径（无端口占用/防火墙问题，权限随默认 DACL）。
+/// Daemon 端 Named Pipe 路径；客户端据此连接，实例自身的 DACL 由
+/// [`restricted_security_attributes`] 构造。
 pub const IPC_PIPE_NAME: &str = r"\\.\pipe\black-hole-ime";
 
 type SecAttrsTuple = (Box<SECURITY_ATTRIBUTES>, Box<SECURITY_DESCRIPTOR>, Vec<u8>);
@@ -255,8 +255,8 @@ type SecAttrsTuple = (Box<SECURITY_ATTRIBUTES>, Box<SECURITY_DESCRIPTOR>, Vec<u8
 /// 不变量——初始化后整体只读，内部指针仅由本进程的 CreateNamedPipeW
 /// 内核调用读取，指向的分配随进程存活，故跨线程共享安全。
 struct SecAttrsValue(SecAttrsTuple);
-// SAFETY: 见类型注释；SECURITY_DESCRIPTOR 因内含 *mut ACL 本身 !Send/!Sync，
-// 只读共享 + 指针进程生命周期内恒定有效，满足 Send/Sync 语义。
+// SAFETY: 见类型注释——`SECURITY_DESCRIPTOR` 内含 `*mut ACL`，本身 !Send/!Sync；
+// 初始化后整体只读共享，且指针在进程生命周期内恒定有效，满足 Send/Sync 语义。
 unsafe impl Send for SecAttrsValue {}
 unsafe impl Sync for SecAttrsValue {}
 
@@ -301,7 +301,7 @@ fn build_security_attributes() -> Result<SecAttrsValue, String> {
         let token_user = &*(token_user_buf.as_ptr() as *const TOKEN_USER);
         let sid_ptr = token_user.User.Sid;
 
-        // EXPLICIT_ACCESS：当前用户 SID，GENERIC_ALL
+        // EXPLICIT_ACCESS：仅当前用户 SID，只授予读写（管道是双工字节流）
         let trustee = TRUSTEE_W {
             pMultipleTrustee: null_mut(),
             MultipleTrusteeOperation: Default::default(),
@@ -413,7 +413,8 @@ impl IpcStream {
         }
     }
 
-    /// 复制底层句柄（服务端用于拆分 reader/writer，与原 TcpStream::try_clone 等价）。
+    /// 复制底层句柄：daemon 用它把读/写两端拆给不同线程，
+    /// 两个 `IpcStream` 指向同一个管道实例（各自持有一份句柄）。
     pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             file: self.file.try_clone()?,
@@ -437,7 +438,8 @@ impl Write for IpcStream {
 }
 
 /// Daemon 端管道监听器。每次 [`IpcListener::accept`] 创建一个双工管道实例并
-/// 阻塞等待客户端连接（实例数不限，等价原 TCP per-connection 线程模型）。
+/// 阻塞等待客户端连接（`PIPE_UNLIMITED_INSTANCES`：每个宿主进程的 TSF DLL
+/// 各占一个实例）。
 pub struct IpcListener {
     pipe_name: Vec<u16>,
     /// bind() 创建的首个实例：既做名称冲突探测（fail-fast），也在
@@ -451,9 +453,9 @@ pub struct IpcListener {
 unsafe impl Send for IpcListener {}
 
 impl Drop for IpcListener {
+    /// `probe` 尚未被 `accept` 取走时需手动关闭首个实例句柄，否则
+    /// `\\.\pipe\black-hole-ime` 在进程存活期间一直被占用。
     fn drop(&mut self) {
-        // probe 尚未被 accept() 取走时，首个管道实例句柄需手动关闭，
-        // 否则 \\.\pipe\black-hole-ime 在进程存活期间一直被占用。
         if let Some(handle) = self.probe.take().filter(|h| !h.is_invalid()) {
             unsafe {
                 let _ = CloseHandle(handle);
@@ -463,11 +465,12 @@ impl Drop for IpcListener {
 }
 
 impl IpcListener {
-    /// 绑定指定管道名。以 FILE_FLAG_FIRST_PIPE_INSTANCE 创建首个实例：
-    /// 若同名管道已存在（如另一个 daemon 在运行），CreateNamedPipeW 返回
-    /// ERROR_ACCESS_DENIED，启动期即报错（等价旧 TcpListener::bind 的 fail-fast）。
-    /// 该实例保留在 listener 内，由第一次 accept() 直接服务，而非关闭——
-    /// 关闭会造成短暂窗口：客户端连上一个随即销毁的实例，或遭遇 ERROR_FILE_NOT_FOUND。
+    /// 绑定指定管道名。以 `FILE_FLAG_FIRST_PIPE_INSTANCE` 创建首个实例做名称冲突
+    /// 探测：同名管道已被占用（另一个 daemon 在运行）时 `CreateNamedPipeW` 返回
+    /// `ERROR_ACCESS_DENIED`，启动期即失败，避免两个 daemon 静默并存。
+    ///
+    /// 该实例保留在 listener 内、由第一次 `accept()` 直接服务，而不是关闭重建：
+    /// 关闭会造成窗口，客户端可能连上随即销毁的实例，或遇到 `ERROR_FILE_NOT_FOUND`。
     pub fn bind(pipe_name: &str) -> io::Result<Self> {
         let listener = Self {
             pipe_name: to_wide(pipe_name),

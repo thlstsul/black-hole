@@ -1,3 +1,9 @@
+//! 平台适配层：把各系统的原生输入法接口接入引擎与 UI 的 IPC 通道。
+//!
+//! 上层只依赖 `PlatformIme`，具体实现按目标平台条件编译导出；不支持的
+//! 平台统一返回 `PlatformError::Unsupported`，避免调用方各自散落 cfg 分支。
+//! 各实现在独立线程上运行，与引擎之间只经 channel 通信，不共享可变状态。
+
 use black_hole_shared::{EngineCommand, SchemeResult, UiCommand};
 use std::sync::mpsc::{Receiver, Sender};
 

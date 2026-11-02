@@ -1,10 +1,8 @@
-//! LLM 整句补全：独立 worker 线程发起 OpenAI 兼容 HTTP 请求，
-//! 结果通过两条旁路通道回传：
-//! - `EngineCommand::UpdateCompletion`：引擎侧持有 hint，Tab 提交时校验后拼入；
-//! - `UiCommand::Completion`：候选窗实时显示 ghost text。
+//! LLM 整句补全：独立 worker 线程调用 OpenAI 兼容接口，结果经
+//! `EngineCommand::UpdateCompletion` 与 `UiCommand::Completion` 双通道回传。
 //!
-//! 引擎线程只负责往本模块的通道投递请求，绝不等待 LLM 响应，
-//! 保证按键管线零阻塞；LLM 未就绪/失败/超时时行为与"无补全"等价。
+//! 引擎线程只投递请求、绝不等待响应，保证按键管线零阻塞；代际号 + abort
+//! 让失败/超时/被作废的补全与"无补全"完全等价。
 
 use black_hole_shared::{CompletionHint, EngineCommand, LlmCompletionSettings, UiCommand};
 use reqwest::{Client, Error};
@@ -182,19 +180,13 @@ fn describe_llm_error(e: &Error, settings: &LlmCompletionSettings) -> String {
     }
 }
 
-/// LLM 补全 worker 线程主循环
+/// LLM 补全 worker 线程主循环。
 ///
-/// - 阻塞在 `recv_timeout` 上，周期性检查停止信号以便优雅退出；
-/// - 收到请求后先等一个**去抖窗口**（输入停顿期），期间持续收集最新请求、
-///   只服务停顿后的最后一条（用户快速连打/翻候选时合并为一次 LLM 调用）；
-/// - 与上次实际处理相同的 (code, selected_index) 直接跳过，避免方向键导航
-///   等未改变输入状态的操作重复触发网络请求；
-/// - 每次有效请求在 **tokio 任务**中执行 async LLM 调用，并持有在途任务的
-///   `JoinHandle`：**新请求发起、或引擎侧上屏（`latest_seq` 递增）时
-///   `abort()` 该任务**——reqwest future 被 drop 即关闭底层连接，
-///   网络请求本身真正终止，而非"发出后丢弃结果"；
-/// - 请求结果经 channel 回传，主循环按 `seq` 校验：过期结果直接丢弃，
-///   不发引擎/UI 双通道，避免过期补全覆盖新结果。
+/// 阻塞在 `recv_timeout` 上周期检查停止信号；收到请求后先等一个**去抖窗口**
+/// （输入停顿期），期间只保留最后一条，用户连打/翻候选合并为一次 LLM 调用。
+/// 每个有效请求在 tokio 任务中执行：新请求或引擎上屏（`latest_seq` 递增）时
+/// `abort()` 在途任务——reqwest future 被 drop 即关闭底层连接，网络请求真正
+/// 终止而非"发出后丢弃结果"；结果按 `seq` 校验，过期结果不投递引擎/UI。
 pub fn run_completion_worker(
     rx: mpsc::Receiver<CompletionRequest>,
     engine_tx: mpsc::Sender<EngineCommand>,
@@ -259,7 +251,7 @@ pub fn run_completion_worker(
         // 上屏（引擎 Committed 递增）则丢弃本请求，防止"上屏前排队、上屏后
         // 处理"的请求拿到新序号后仍产出可交付的过期补全。
         let generation_at_dequeue = latest_seq.load(Ordering::SeqCst);
-        // 去抖：等待输入停顿窗口，期间持续收走更新的请求，只保留最后一条
+        // 去抖：只保留停顿前的最后一条请求
         let deadline = Instant::now() + DEBOUNCE;
         req = collect_newest_during_debounce(&rx, req, deadline);
         if stop.load(Ordering::Relaxed) {
@@ -339,7 +331,8 @@ fn collect_newest_during_debounce(
     req
 }
 
-/// 清空引擎/UI 两侧补全状态（无补全或失败时复用）
+/// 清空引擎/UI 两侧补全状态：两侧必须同时清，否则残留的 hint / ghost text
+/// 会被 Tab 当成仍有效的补全。
 fn clear_completion(
     engine_tx: &mpsc::Sender<EngineCommand>,
     ui_render_tx: &mpsc::Sender<UiCommand>,

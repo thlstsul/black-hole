@@ -1,3 +1,9 @@
+//! TIP 的注册状态检测与提权自动注册/启用（daemon 启动流程调用）。
+//!
+//! 注册要写 HKCR/HKLM，必须走提权：用 `ShellExecuteExW` 的 `runas` 动词启动
+//! `regsvr32.exe /s`，由 UAC 提权后执行 `DllRegisterServer`。失败只上报错误、
+//! 不阻断 daemon 启动（输入法未注册时用户仍可用其它输入法）。
+
 use std::io::{self, ErrorKind};
 use std::mem;
 use std::path::Path;
@@ -24,13 +30,14 @@ use super::{CLSID_BLACKHOLE_TIP, GUID_PROFILE_BLACKHOLE};
 /// 输入法注册的语言 ID（与 registry.rs 中 PROFILE_LANGIDS 同源）。
 const LANGID: u16 = DEFAULT_LANGID;
 
-// ---------------------------------------------------------------------------
-// Registration check
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
+// 注册状态检测
+// ------------------------------------------------------------------
 
 /// 检查输入法是否已在注册表中注册。
 ///
-/// 通过检测 `HKEY_CLASSES_ROOT\CLSID\{CLSID_BLACKHOLE_TIP}` 是否存在来判断。
+/// 只探测 `HKEY_CLASSES_ROOT\CLSID\{CLSID_BLACKHOLE_TIP}` 键是否存在：它是
+/// `DllRegisterServer` 写入的第一项，无需初始化 COM 即可快速判定。
 pub fn is_registered() -> bool {
     unsafe {
         let clsid_path = format!("CLSID\\{{{:?}}}", CLSID_BLACKHOLE_TIP);
@@ -52,20 +59,16 @@ pub fn is_registered() -> bool {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Auto registration
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
+// 提权自动注册
+// ------------------------------------------------------------------
 
-/// 以管理员权限自动注册 IME DLL。
+/// 以管理员权限注册 IME DLL：提权执行 `regsvr32.exe /s <dll_path>` 并等待其退出。
 ///
-/// 使用 `ShellExecuteExW` + `"runas"` 动词启动 `regsvr32.exe /s <dll_path>`，
-/// 并等待进程结束获取退出码。
-///
-/// # Errors
-///
-/// - 当 DLL 路径包含非法字符或参数构造失败时返回错误
-/// - 当无法启动提权进程（如用户拒绝 UAC）时返回错误
-/// - 当 `regsvr32` 返回非零退出码时返回错误
+/// 走 `ShellExecuteExW` + `"runas"` 动词触发 UAC，因为注册要写 HKCR/HKLM；
+/// 用户拒绝提权时 `ShellExecuteExW` 直接失败。必须等到进程结束再判退出码——
+/// `regsvr32` 把 `DllRegisterServer` 的 HRESULT 折算成自己的进程退出码，
+/// 不等就无从得知注册是否真正成功。
 pub fn register_ime(dll_path: &Path) -> io::Result<()> {
     let dll_path_str = dll_path.to_string_lossy();
     let params = format!("/s \"{}\"", dll_path_str);
@@ -90,7 +93,7 @@ pub fn register_ime(dll_path: &Path) -> io::Result<()> {
         ))
     })?;
 
-    // hProcess is only valid when SEE_MASK_NOCLOSEPROCESS is set
+    // 仅当 fMask 置了 SEE_MASK_NOCLOSEPROCESS 时 hProcess 才有效
     let h_process = sei.hProcess;
     if h_process.is_invalid() {
         return Err(io::Error::other(
@@ -98,7 +101,8 @@ pub fn register_ime(dll_path: &Path) -> io::Result<()> {
         ));
     }
 
-    // Wait up to 30 seconds for regsvr32 to finish
+    // regsvr32 执行期间可能弹 UAC 交互，等待上限取 30s；超时按失败处理并
+    // 立即关闭进程句柄，避免句柄泄漏
     let wait_result = unsafe { WaitForSingleObject(h_process, 30_000) };
     let exit_code = if wait_result == WAIT_OBJECT_0 {
         let mut code: u32 = 0;
@@ -124,9 +128,9 @@ pub fn register_ime(dll_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Enable keyboard (add to input method list)
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
+// 启用键盘（添加到输入法列表）
+// ------------------------------------------------------------------
 
 /// 检查输入法语言配置文件是否已启用（即已添加到输入法列表）。
 ///
@@ -180,10 +184,7 @@ pub fn is_profile_enabled() -> bool {
 /// `ITfInputProcessorProfiles::EnableLanguageProfile` 是按当前用户（HKCU）
 /// 生成的启用状态写入，无需管理员权限。对已启用的配置文件重复调用是幂等的。
 ///
-/// # Errors
-///
-/// - COM 初始化或接口创建失败时返回错误
-/// - TSF 拒绝启用该配置文件时返回错误
+/// COM 初始化、接口创建失败或 TSF 拒绝启用时以 `io::Error` 返回。
 pub fn enable_keyboard() -> io::Result<()> {
     unsafe {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -208,9 +209,9 @@ pub fn enable_keyboard() -> io::Result<()> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
+// 辅助函数
+// ------------------------------------------------------------------
 
 fn null_terminated_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()

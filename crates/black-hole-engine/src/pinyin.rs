@@ -1,3 +1,9 @@
+//! 全拼编解码器：把连续字母按键切分为拼音音节，产出连续编码、空格分隔编码、
+//! 简拼编码与音节图，供方案层查询词典。
+//!
+//! `full_input` 是唯一事实来源，每次按键整串重建以避免增量切分的局部最优；
+//! 贪心切分只服务实时音节前缀，完整切分集合交给 DP 以保留多种读法。
+
 use crate::{Codec, CodecState, SyllableGraph};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -5,6 +11,9 @@ use std::sync::OnceLock;
 use tracing::debug;
 
 /// 拼音音节切分器
+///
+/// 不变量：`syllables` 拼接 `raw_input` 恒等于 `full_input` 的贪心切分，
+/// 其中 `raw_input` 是末尾尚未成音节的残余（可能是正在输入的半截音节）。
 pub struct PinyinCodec {
     syllables: Vec<String>,
     raw_input: String,
@@ -54,6 +63,10 @@ impl PinyinCodec {
         self.syllables_resegmented().join(" ")
     }
 
+    /// 返回基于 DP 全切分集合构建的音节图（不是贪心切分）
+    ///
+    /// 解码层需要并存多种读法（如 "xian" 既可是 "xian" 也可是 "xi"+"an"），
+    /// 只传贪心结果会让部分词典词永远无法命中。
     pub fn syllable_graph(&self) -> SyllableGraph {
         SyllableGraph::from_segmentations(&self.all_segmentations)
     }
@@ -66,6 +79,9 @@ impl PinyinCodec {
             .collect()
     }
 
+    /// 删除末字符并重建切分，返回是否仍有输入
+    ///
+    /// 返回 false 表示编码已空，调用方据此结束组合态（已上屏文本不受影响）。
     pub fn pop(&mut self) -> bool {
         if self.full_input.is_empty() {
             return false;
@@ -75,11 +91,16 @@ impl PinyinCodec {
         !self.full_input.is_empty()
     }
 
+    /// 重建切分与全切分集合。
+    ///
+    /// 贪心增量扫描保证逐键都能拿到实时音节前缀，DP 负责完整切分集合；
+    /// 两者都只由 `full_input` 派生，因此可幂等重放（`pop` 后整串重建即可）。
     fn rebuild(&mut self) {
         debug!("rebuild start: input='{}'", self.full_input);
         self.syllables.clear();
         self.raw_input.clear();
 
+        // 命中缓存可跳过 DP；未命中先清空，避免残留上一串输入的切分结果。
         if let Some(cached) = self.segmentation_cache.get(&self.full_input) {
             self.all_segmentations = cached.clone();
         } else {
@@ -92,8 +113,11 @@ impl PinyinCodec {
             self.try_segment();
         }
 
+        // 增量扫描不产出全切分集合，故缓存未命中时在此补一次 DP。
         if self.all_segmentations.is_empty() && !self.full_input.is_empty() {
             self.compute_all_segmentations();
+            // 容量上限：超出即整体清空。真实打字只在一小段前缀上反复回退，
+            // 简单清空足够，无需 LRU。
             if self.segmentation_cache.len() >= 100 {
                 self.segmentation_cache.clear();
             }
@@ -109,8 +133,10 @@ impl PinyinCodec {
         );
     }
 
-    /// 尝试将当前累积的 raw_input 切分为有效拼音音节
-    /// 使用贪心最长匹配策略（保留向后兼容）
+    /// 尝试把当前累积的 raw_input 切分为有效音节
+    ///
+    /// 逐键调用，必须是廉价的贪心最长匹配；多种切分的开销留给 `dp_segment`，
+    /// 它只在整串重建时跑一次。
     fn try_segment(&mut self) {
         let (result, remaining) = greedy_segment(&self.raw_input, self.valid_syllables);
         if !result.is_empty() {
@@ -120,6 +146,8 @@ impl PinyinCodec {
     }
 
     /// 使用动态规划计算所有可能的切分结果
+    ///
+    /// 整串无法完整切分（输入还没输完）时回退到部分切分。
     fn compute_all_segmentations(&mut self) {
         if self.full_input.is_empty() {
             return;
@@ -131,7 +159,9 @@ impl PinyinCodec {
         }
     }
 
-    /// 计算部分切分（允许末尾有未识别的字符）
+    /// 计算部分切分：从最长前缀往回找，直到某个前缀能完整切分
+    ///
+    /// 这样未输完的尾部（未成音节的残余）不会让整个音节图为空。
     fn compute_partial_segmentations(&mut self) {
         let len = self.full_input.len();
         for end_pos in (1..=len).rev() {
@@ -146,6 +176,7 @@ impl PinyinCodec {
 }
 
 impl Codec for PinyinCodec {
+    /// 接收字母键并整串重建切分；非字母返回 `Rejected`，由调用方交还系统处理
     fn push(&mut self, ch: char) -> CodecState {
         if !ch.is_ascii_alphabetic() {
             return CodecState::Rejected;
@@ -172,14 +203,18 @@ impl Codec for PinyinCodec {
         self.raw_input.clear();
         self.full_input.clear();
         self.all_segmentations.clear();
-        // 优化：保留缓存，因为后续可能还会用到
-        // self.segmentation_cache.clear();
+        // 有意保留 segmentation_cache：重置后用户常会重新输入相同前缀，
+        // 缓存条目由 rebuild 的 100 条上限兜底，不会无界增长。
     }
 }
 
+/// 每个起始位置保留的最大切分数：限制 DP 组合规模，避免长输入下候选爆炸
 const MAX_SEGMENTATIONS: usize = 50;
 
-/// 贪心最长匹配切分
+/// 贪心最长匹配切分，返回 (已切出的音节, 末尾未能成音节的残余)
+///
+/// 单次最多看 6 个字符（"zhuang" 是最长拼音音节）；残余由调用方继续累积，
+/// 等后续按键补全音节。
 fn greedy_segment(input: &str, valid_syllables: &HashSet<&str>) -> (Vec<String>, String) {
     let mut remaining = input;
     let mut result = Vec::new();
@@ -270,7 +305,9 @@ fn dp_segment(
     dp[0].iter().map(materialize_path).collect()
 }
 
-/// 构建有效拼音音节集合（使用 OnceLock 全局缓存）
+/// 构建有效拼音音节集合（OnceLock 全局缓存）
+///
+/// 约 400 条音节、构建一次即可，全局共享避免每个 codec 实例重复建表。
 fn build_syllable_set() -> &'static HashSet<&'static str> {
     static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
     SET.get_or_init(|| {
@@ -387,7 +424,7 @@ mod tests {
         }
 
         let syllables = codec.syllables();
-        // 应该是 ["xiang", "an"] 或类似的合理切分
+        // 该输入存在多种合理切分（xiang+an、xian+gan），这里只钉住"确实切出了音节"
         assert!(!syllables.is_empty(), "应该有切分结果");
     }
 

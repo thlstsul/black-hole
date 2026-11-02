@@ -1,5 +1,9 @@
+//! Linux 开机自启实现：读写 XDG autostart desktop 文件。
+//!
+//! 路径遵循 XDG 规范：`$XDG_CONFIG_HOME` 未设置时回落 `~/.config`，不依赖
+//! 特定桌面环境；删除时文件不存在视为已是关闭状态，保证调用方幂等。
+
 #![cfg(target_os = "linux")]
-//! Linux：XDG autostart desktop 文件
 
 use super::*;
 use std::env;

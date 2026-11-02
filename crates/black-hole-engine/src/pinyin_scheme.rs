@@ -1,3 +1,9 @@
+//! 全拼输入方案：把 PinyinCodec 的切分结果拼成音节图，叠加解码/前缀/用户词典
+//! 三层候选后统一排序，并负责上屏学习与个人 Bigram 落盘。
+//!
+//! 候选与解码产物都挂在 `input_version` 上：导航、选词不改编码时直接复用缓存；
+//! 版本不一致时禁止按解码产物学习，避免把陈旧路径的词对写进用户词典。
+
 use crate::scheme_helpers;
 use crate::scheme_helpers::ComposeState;
 use crate::user_learning::UserLearning;
@@ -14,13 +20,18 @@ use std::sync::{Arc, Mutex};
 use tracing::debug;
 
 /// 拼音输入方案
+///
+/// 不变量：`cached_version == input_version` 时，`last_query` 与
+/// `learning.last_decoded` 才描述当前编码；编码一变就必须作废，
+/// 否则上屏会按旧候选的解码路径去学习。
 pub struct PinyinScheme {
     codec: PinyinCodec,
     dictionary: Box<dyn Dictionary>,
     lm: LanguageModel,
     /// 用户词典/词频缓存/解码产物/Bigram 观测与落盘（与双拼方案共享实现）
     learning: UserLearning,
-    /// 优化：缓存最近一次查询结果，避免重复查询
+    /// 最近一次候选结果：方向键导航、数字选词都不改编码，复用可跳过整条流水线，
+    /// 同时保证候选顺序在这些操作期间稳定
     last_query: Option<(String, Vec<Candidate>)>,
     /// 输入版本号，每次编码变化时递增，不变时跳过重复计算
     input_version: u64,
@@ -88,18 +99,24 @@ impl PinyinScheme {
         self.learning.flush_bigram(&mut self.lm);
     }
 
+    /// 生成当前编码的候选列表。
+    ///
+    /// 流水线：解码层 → 前缀层 → 用户词典层，三层共用 `seen_texts` 去重，
+    /// 最后统一按来源分层排序（字数与音节数对齐的候选额外优先）。
+    /// 排序必须等三层填充完毕再执行，否则后插入的高分候选会破坏层序。
     fn current_candidates(&mut self) -> Vec<Candidate> {
         debug!(
             "current_candidates start: code='{}'",
             self.codec.full_code()
         );
 
+        // 词频缓存只是解码期加成，命中上限直接丢弃即可（可再预取），
+        // 避免长时间使用后常驻内存无界增长。
         if self.learning.user_freq_cache.len() > 500 {
             self.learning.user_freq_cache.clear();
         }
 
-        // 版本号未变（编码未变），直接返回上一轮缓存结果
-        // 方向键导航、数字选词等操作不改变编码，可跳过整条流水线
+        // 编码未变即复用上一轮结果：导航、选词不改编码，可跳过整条流水线
         if self.input_version == self.cached_version
             && let Some((_, cached_candidates)) = &self.last_query
         {
@@ -119,13 +136,12 @@ impl PinyinScheme {
         self.prefix_layer(&full_code, &spaced_code, &abbreviated, &mut acc);
         self.user_dict_layer(&spaced_code, &mut acc);
 
-        // 当输入恰好被完整切分为音节时，优先将字数等于音节数的候选排在前面
+        // 音节数与"是否完整切分"共同决定排序时的字数对齐优先级
         let syllable_count = spaced_code.split_whitespace().count();
         let is_fully_segmented =
             !spaced_code.is_empty() && full_code == spaced_code.replace(' ', "");
 
-        // 排序：按来源分层，用户词 > 整句精确匹配 > 组合 > 前缀匹配 > 简拼匹配
-        // 输入完整切分时，字数等于音节数的候选额外优先
+        // 分层排序：用户词 > 整句精确匹配 > 组合 > 前缀匹配 > 简拼匹配
         sort_candidates(&mut candidates, syllable_count, is_fully_segmented);
 
         self.last_query = Some((full_code.clone(), candidates.clone()));
@@ -169,7 +185,6 @@ impl PinyinScheme {
         );
 
         for result in decode_results {
-            // 缓存解码产物：上屏时按选中文本反查候选来源（整句 vs 词级）
             decoded_map.insert(result.text.clone(), result.clone());
             let comment = if result.is_partial {
                 Some("组合".to_string())
@@ -201,8 +216,10 @@ impl PinyinScheme {
             }
         }
 
+        // 简拼至少两字母才查：单字母命中面过大且噪音高
         if !abbreviated.is_empty() && abbreviated.len() >= 2 {
             for cand in self.dictionary.prefix_lookup(abbreviated) {
+                // 简拼是弱匹配，分数减半，避免压过完整的全拼前缀结果
                 acc.push_or_replace(
                     cand.text,
                     cand.score / 2,
@@ -295,7 +312,7 @@ impl InputScheme for PinyinScheme {
     fn reset(&mut self) {
         self.codec.reset();
         self.input_version += 1;
-        self.last_query = None; // 清除缓存
+        self.last_query = None;
         self.learning.clear_decoded();
         self.compose.reset();
     }
@@ -404,7 +421,6 @@ mod tests {
         ])
     }
 
-    /// 构造带光标前文的上下文
     fn ctx_with_preceding(text: &str) -> InputContext {
         InputContext {
             preceding_text: Some(text.to_string()),
@@ -596,7 +612,7 @@ mod tests {
         let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
-        // 输入 "zhongwen"
+        // 前 8 键拼出 "zhongwen"，末尾的 n 再触发一次查询以取得候选结果
         for ch in ["z", "h", "o", "n", "g", "w", "e", "n"] {
             let _ = scheme.handle_key(&key_event(ch), &ctx);
         }
@@ -657,7 +673,7 @@ mod tests {
         let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
-        // 输入 "abafu"
+        // 前 5 键拼出 "abafu"，末尾的 u 再触发一次查询以取得候选结果
         for ch in ["a", "b", "a", "f", "u"] {
             let _ = scheme.handle_key(&key_event(ch), &ctx);
         }
@@ -687,15 +703,14 @@ mod tests {
         let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
-        // 输入 "zhuang"
+        // 末尾的 g 让编码变成 "zhuangg"，同时存在 zhuang+g 与 zhu+ang+g 两种切分
         for ch in ["z", "h", "u", "a", "n", "g"] {
             let _ = scheme.handle_key(&key_event(ch), &ctx);
         }
 
-        // 应该能匹配到多种切分结果
+        // 只要求确实产出了候选：具体采用哪种切分由解码排序决定，这里不锁死
         let result = scheme.handle_key(&key_event("g"), &ctx);
         if let SchemeResult::Composing { candidates, .. } = result {
-            // 至少应该有一些候选
             assert!(!candidates.is_empty(), "应该有候选词");
         } else {
             panic!("输入 zhuang 后应处于 Composing 状态");
@@ -710,14 +725,13 @@ mod tests {
         let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
-        // 输入 "zhongwen" 会生成简拼 "zw"
+        // 词条 "zw" 是简拼编码，输入 zhongwen 后应能命中该候选
         for ch in ["z", "h", "o", "n", "g", "w", "e", "n"] {
             let _ = scheme.handle_key(&key_event(ch), &ctx);
         }
 
         let result = scheme.handle_key(&key_event("n"), &ctx);
         if let SchemeResult::Composing { candidates, .. } = result {
-            // 应该能通过简拼匹配到 "中文"
             assert!(
                 candidates.iter().any(|c| c.text == "中文"),
                 "应能匹配到候选 '中文'，实际候选: {:?}",
@@ -761,7 +775,6 @@ mod tests {
                 "应能生成整句候选 '中国'，实际候选: {:?}",
                 candidates
             );
-            // 整句候选应带有 comment
             let sentence = candidates.iter().find(|c| c.text == "中国");
             assert!(
                 sentence.is_some_and(|c| c.comment.as_deref() == Some("整句")),
@@ -829,7 +842,7 @@ mod tests {
         let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
-        // 输入 "zhong"
+        // 前 5 键拼出 "zhong"，末尾的 g 再触发一次查询以取得候选结果
         for ch in ["z", "h", "o", "n", "g"] {
             let _ = scheme.handle_key(&key_event(ch), &ctx);
         }
@@ -867,7 +880,7 @@ mod tests {
         let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
-        // 输入 "zhong"
+        // 前 5 键拼出 "zhong"，末尾的 g 再触发一次查询以取得候选结果
         for ch in ["z", "h", "o", "n", "g"] {
             let _ = scheme.handle_key(&key_event(ch), &ctx);
         }
@@ -903,7 +916,7 @@ mod tests {
         let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
-        // 输入 "zhong"
+        // 前 5 键拼出 "zhong"，末尾的 g 再触发一次查询以取得候选结果
         for ch in ["z", "h", "o", "n", "g"] {
             let _ = scheme.handle_key(&key_event(ch), &ctx);
         }
@@ -980,7 +993,7 @@ mod tests {
         let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path());
         let ctx = InputContext::caret(0, 0, 20);
 
-        // 输入 "abafu"
+        // 前 5 键拼出 "abafu"，末尾的 u 再触发一次查询以取得候选结果
         for ch in ["a", "b", "a", "f", "u"] {
             let _ = scheme.handle_key(&key_event(ch), &ctx);
         }

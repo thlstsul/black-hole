@@ -1,13 +1,8 @@
-// ---------------------------------------------------------------------------
-// daisyUI 默认主题调色板（light / dark）
-//
-// 取色自 daisyUI 5 内置的 `light` / `dark` 主题，即其 CSS 变量 `--color-*`
-// 的 sRGB 值。换算链路：OKLCH → OKLab → linear sRGB（标准 Oklab 矩阵）
-// → sRGB gamma（IEC 61966-2-1）；部分色值在注释中附了 daisyUI 的 OKLCH
-// 原始定义，便于日后与升级后的定义逐项比对。
-//
-// 候选窗与设置面板共用同一套调色板，使两个窗口在切换主题时观感一致。
-// ---------------------------------------------------------------------------
+//! daisyUI `light` / `dark` 主题调色板及其到 egui 样式的映射。
+//!
+//! 色值取 daisyUI 5 的 CSS 变量（`--color-*`），换算链路为
+//! OKLCH → OKLab → linear sRGB（标准 Oklab 矩阵）→ sRGB gamma（IEC 61966-2-1），
+//! 注释保留原始 OKLCH 定义便于日后比对；候选窗与设置面板共用同一套调色板。
 
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -73,7 +68,6 @@ fn system_dark() -> bool {
     const TTL: Duration = Duration::from_secs(1);
     let mut cache = SYSTEM_DARK.lock().unwrap_or_else(PoisonError::into_inner);
     match *cache {
-        // 缓存仍然新鲜
         Some((updated_at, dark)) if updated_at.elapsed() < TTL => dark,
         _ => {
             let dark = system_uses_dark_mode();

@@ -1,3 +1,9 @@
+//! TSF 文本服务对象（`BlackHoleTextService`）：Activate/Deactivate 与按键、合成、布局、线程管理器事件四类 sink 回调的实现。
+//!
+//! 平台约束：回调在宿主线程上持 TSF 内部锁运行，COM 调用不得在持有 `ServiceInner`
+//! 锁时进行（锁序倒置死锁）；OnSetFocus 期间禁止请求 `TF_ES_SYNC` 编辑会话（MS 文档
+//! 明确有死锁风险），光标补报一律走 `TF_ES_ASYNC` 只读会话。
+
 use super::super::ipc::{IpcRequest, IpcResponse, read_response, send_request_buf};
 use super::auto_switch::{
     AutoSwitchEditSession, FocusAutoSwitchSession, SuggestionReadSession, apply_auto_mode_toggle,
@@ -102,9 +108,9 @@ pub(crate) fn decide_english_auto_switch(
     }
 }
 
-// ---------------------------------------------------------------------------
-// COM object: BlackHoleTextService
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
+// COM 对象：BlackHoleTextService
+// ------------------------------------------------------------------
 
 #[implement(
     ITfTextInputProcessor,
@@ -115,9 +121,8 @@ pub(crate) fn decide_english_auto_switch(
 )]
 pub struct BlackHoleTextService {
     pub(crate) inner: Arc<Mutex<ServiceInner>>,
-    /// Only the primary COM object created by the class factory should
-    /// influence the DLL global reference count.  Temporary sink objects
-    /// reused inside the same DLL must not touch it.
+    /// 只有类工厂创建的主 COM 对象才参与 DLL 全局引用计数；
+    /// 同 DLL 内复用的临时 sink 对象不得触碰计数。
     pub(crate) track_ref_count: bool,
 }
 
@@ -143,8 +148,7 @@ impl BlackHoleTextService {
         }
     }
 
-    /// Create a lightweight sink wrapper that shares the same inner state
-    /// but does not affect the DLL reference count.
+    /// 创建共享同一 inner 状态的轻量 sink 包装，不影响 DLL 引用计数。
     pub(crate) fn new_for_sink(inner: Arc<Mutex<ServiceInner>>) -> Self {
         Self {
             inner,
@@ -173,7 +177,7 @@ impl BlackHoleTextService {
         sync_settings_from_daemon_inner(&self.inner);
     }
 
-    /// Disconnect from the daemon IPC server and clean up state.
+    /// 断开 daemon IPC 并清理服务状态。
     fn disconnect_ipc(&self) {
         let mut inner = lock_service(&self.inner);
         inner.ipc_conn = None;
@@ -182,12 +186,12 @@ impl BlackHoleTextService {
         inner.active = false;
     }
 
-    /// Send a UI command to the daemon via IPC.
+    /// 经 IPC 向 daemon 发送 UI 命令（自动重连、失败记日志）。
     fn send_ui_command(&self, cmd: UiCommand) {
         send_ui_command_inner(&self.inner, cmd);
     }
 
-    /// Send Reset to the engine and end any active composition.
+    /// 向引擎发送 Reset 并结束进行中的合成。
     /// `preserve_input` 为 true 时保留输入框中的文本（相当于上屏），否则清空取消。
     ///
     /// 会请求同步编辑会话（结束合成），因此**不得在编辑会话内调用**——
@@ -239,7 +243,6 @@ impl BlackHoleTextService {
         }
     }
 
-    /// Check whether an active composition exists.
     fn is_composing(&self) -> bool {
         let inner = lock_service(&self.inner);
         inner
@@ -467,15 +470,14 @@ pub(crate) fn sync_settings_from_daemon_inner(inner_arc: &Arc<Mutex<ServiceInner
 /// 依次发送 SetInputMode* 上报模式并显式 Show 徽标（顺序先字样后 Show，
 /// 使 Show 触发的重绘必然呈现新字样）——切换实例必然持有输入焦点，Show
 /// 携带本实例自己的有效焦点光标；其它进程收到模式上报（SetInputMode*）
-/// 只同步字样不改显隐（评审 P2 修复：跨进程同步不得基于过期光标重显）。
+/// 只同步字样不改显隐（跨进程同步不得基于过期光标重显）。
 pub(crate) fn apply_input_mode_toggle(inner: &Arc<Mutex<ServiceInner>>, english: bool) {
     let svc = BlackHoleTextService::new_for_sink(inner.clone());
     svc.on_input_mode_toggled(english);
 }
 
-/// 自动切换专用的模式切换收尾：语义同上，但**不请求编辑会话**（自动切换的
-/// 调用点都在编辑会话内或已保证无进行中的合成，见 [`BlackHoleTextService::
-/// on_auto_mode_toggled`]）。
+/// 自动切换专用的模式切换收尾：语义同上，但**不请求编辑会话**——调用点都在
+/// 编辑会话内或已保证无进行中的合成（见 [`BlackHoleTextService::on_auto_mode_toggled`]）。
 pub(crate) fn apply_auto_input_mode_toggle(inner: &Arc<Mutex<ServiceInner>>, english: bool) {
     let svc = BlackHoleTextService::new_for_sink(inner.clone());
     svc.on_auto_mode_toggled(english);
@@ -511,14 +513,13 @@ fn variant_i32(v: i32) -> VARIANT {
     }
 }
 
-/// 判断虚拟键是否为 Ctrl（含左右键）。
 fn is_ctrl_key(vk: VIRTUAL_KEY) -> bool {
     vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 // ITfTextInputProcessor
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 
 impl ITfTextInputProcessor_Impl for BlackHoleTextService_Impl {
     fn Activate(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32) -> Result<()> {
@@ -653,9 +654,9 @@ impl BlackHoleTextService_Impl {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 // ITfKeyEventSink
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 
 impl ITfKeyEventSink_Impl for BlackHoleTextService_Impl {
     fn OnSetFocus(&self, fforeground: BOOL) -> Result<()> {
@@ -1110,9 +1111,9 @@ impl BlackHoleTextService_Impl {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 // ITfCompositionSink
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 
 impl ITfCompositionSink_Impl for BlackHoleTextService_Impl {
     fn OnCompositionTerminated(
@@ -1140,9 +1141,9 @@ impl BlackHoleTextService_Impl {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 // ITfTextLayoutSink
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 
 impl ITfTextLayoutSink_Impl for BlackHoleTextService_Impl {
     fn OnLayoutChange(
@@ -1225,7 +1226,7 @@ impl BlackHoleTextService_Impl {
 
         // 会话携带本次布局事件的源 context：会话执行时锁内 context 可能
         // 已被 OnSetFocus/OnPushContext 等路径覆写，从锁重取会让 GetTextExt
-        // 跑在错误 context 上（评审 P3 修复）
+        // 跑在错误 context 上
         let Some(ctx) = pic.to_owned() else {
             // 非编辑上下文的布局事件（pic 为 None）：无可查询布局，按回调
             // 语义成功返回（Err 会作为 HRESULT 上抛给 TSF）
@@ -1258,9 +1259,9 @@ impl BlackHoleTextService_Impl {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 // ITfThreadMgrEventSink
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 
 impl ITfThreadMgrEventSink_Impl for BlackHoleTextService_Impl {
     fn OnInitDocumentMgr(&self, _pdocmgr: Ref<'_, ITfDocumentMgr>) -> Result<()> {
@@ -1353,11 +1354,11 @@ impl ITfThreadMgrEventSink_Impl for BlackHoleTextService_Impl {
     fn OnPushContext(&self, pic: Ref<'_, ITfContext>) -> Result<()> {
         safe_com(|| {
             // 记录最近压栈的 context：焦点切换后 OnSetFocus/OnLayoutChange
-            // 需要它请求光标读取会话（输入前定位徽标）；按键路径随后也会刷新。
+            // 需要它请求光标读取会话（输入前定位徽标）；按键路径随后会刷新。
             // 仅在当前未记录 context 时采纳：应用可能向非聚焦文档压入
             // context（后台文档/弹出层），直接覆写会挤掉聚焦 context——后续
-            // TF_LC_CHANGE 因 context 不匹配被跳过，打字前光标跟踪静默失效
-            // （评审 P3 修复）。非阻塞：teardown 路径持 TSF 内部锁回调，
+            // TF_LC_CHANGE 因 context 不匹配被跳过，打字前光标跟踪静默失效。
+            // 非阻塞：teardown 路径持 TSF 内部锁回调，
             // 同步等本锁会锁序倒置死锁
             if let Some(c) = pic.to_owned()
                 && let Some(mut inner) = try_lock_service(&self.inner)

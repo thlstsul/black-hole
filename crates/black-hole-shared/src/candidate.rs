@@ -1,3 +1,8 @@
+//! 引擎与 UI 之间传递的输入数据结构：候选词、输入上下文与方案结果。
+//!
+//! 全部经 IPC 序列化传输；新增字段必须加 `#[serde(default)]` 以兼容
+//! TSF DLL 等组件滚动升级时的旧版本发送方。
+
 use serde::{Deserialize, Serialize};
 
 /// 单个候选词
@@ -90,7 +95,7 @@ pub enum SchemeResult {
 }
 
 impl SchemeResult {
-    /// 获取当前编码（如果有）
+    /// 仅在 `Composing` 状态下有编码；上屏/取消/忽略已无编码可展示
     pub fn code(&self) -> Option<&str> {
         match self {
             SchemeResult::Composing { code, .. } => Some(code),

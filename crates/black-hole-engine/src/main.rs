@@ -1,3 +1,9 @@
+//! 引擎命令行手工验证工具：把终端输入逐字符转成 KeyEvent 喂给 Engine，
+//! 打印组合态与上屏结果，供脱离 TSF 宿主时排查方案层逻辑。
+//!
+//! 不模拟修饰键，也不提供真实光标上下文（InputContext 固定为 caret(0,0,0)），
+//! 因此只覆盖方案与解码路径；`:pinyin` / `:shuangpin` / `:quit` 为内置命令。
+
 use black_hole_engine::EngineBuilder;
 use black_hole_shared::{
     EngineCommand, InputContext, KeyEvent, KeyState, Modifiers, SchemeId, SchemeResult,
@@ -91,7 +97,10 @@ fn main() {
             _ => {}
         }
 
-        // 将输入的每个字符作为按键发送给引擎
+        // ------------------------------------------------------------------
+        // 按键回放：整行输入逐字符送入方案，末尾补一个 Enter 提交再 Reset，
+        // 与真实输入法「逐键处理 → Enter 上屏 → 清空组合态」的时序一致。
+        // ------------------------------------------------------------------
         for ch in line.chars() {
             let key = KeyEvent {
                 key: ch.to_string(),
@@ -127,9 +136,7 @@ fn main() {
                 SchemeResult::Cancelled => {
                     info!("  cancelled");
                 }
-                SchemeResult::Ignored => {
-                    // 忽略非字母输入
-                }
+                SchemeResult::Ignored => {}
             }
         }
 

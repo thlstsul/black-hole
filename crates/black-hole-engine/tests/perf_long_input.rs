@@ -1,9 +1,9 @@
-// 性能回归测试：验证长输入（输入越多越卡顿）问题已修复。
-//
-// 历史问题：`PinyinCodec::rebuild` 每次按键都全量重算切分（dp_segment），
-// 且路径用 Vec<String> 深拷贝存储，开销 O(n²×50) 随输入长度二次增长——
-// 39 字输入时单键可达 30-80ms。修复后路径改为共享尾部链表（Rc），
-// 每次按键降为 O(n×6×50) 的轻量节点分配。
+//! 长输入性能回归：钉住「逐键耗时不得随输入长度二次增长」这一底线。
+//!
+//! 历史问题：`PinyinCodec::rebuild` 每次按键都全量重算切分（dp_segment），且路径
+//! 用 `Vec<String>` 深拷贝存储，开销 O(n²×50)，39 字输入时单键可达 30-80ms；
+//! 修复后路径改为共享尾部链表（Rc），降为 O(n×6×50) 的轻量节点分配。
+
 use black_hole_engine::{InputScheme, PinyinScheme, RimeDict, default_user_dict_dir};
 use black_hole_shared::{InputContext, KeyEvent, KeyState, Modifiers};
 use std::sync::Arc;
@@ -40,7 +40,7 @@ fn real_dict() -> Arc<RimeDict> {
     )
 }
 
-/// 逐键输入，返回每键耗时（µs）。scheme 在轮次间复位，避免输入累积。
+/// 逐键输入并返回每键耗时；scheme 在轮次间复位，避免上一轮输入累积
 fn type_keys(scheme: &mut PinyinScheme, input: &str) -> Vec<Duration> {
     let c = ctx();
     scheme.reset();
@@ -72,6 +72,7 @@ fn report(input: &str, label: &str, per_key: &[Duration]) {
     );
 }
 
+/// 断言 39 字输入除冷启动首键外逐键平均 < 20ms，即耗时不再随长度二次增长
 #[test]
 fn bench_long_input_growth() {
     let bigram_path = std::env::temp_dir().join("bh_perf_long_pinyin/user_bigram.txt");

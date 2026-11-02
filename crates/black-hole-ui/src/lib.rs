@@ -1,3 +1,7 @@
+//! 候选窗与设置面板共用的 eframe/egui 基础设施：wgpu 配置、字体加载、Windows DWM 幽灵窗自愈。
+//!
+//! 候选窗随 daemon 常驻、每次按键都可能渲染，因此这里的配置优先保证长时运行
+//! 稳定（绕开崩溃驱动、抑制逐帧噪音日志）而非渲染性能。
 use black_hole_shared::candidate_layout::{
     CANDIDATE_WINDOW_WIDTH, EXPANDED_AVAILABLE_WIDTH, ITEM_SPACING,
     layout_candidates_into_rows_excluding,
@@ -71,7 +75,7 @@ mod dwm_heal {
 
     /// 连续命中外部进程窗口多少次才触发 heal：置顶覆盖窗口或混合 DPI
     /// 偏差会造成单次误报，连续 10 次（≈0.3s）才判定为幽灵态，
-    /// 单次命中降为 debug（2026-10-27 评审 P3）
+    /// 单次命中降为 debug
     const GHOST_HEAL_CONFIRMATION_HITS: usize = 10;
     static GHOST_HIT_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -108,7 +112,7 @@ mod dwm_heal {
     }
 
     /// 清零连续命中计数：supervisor 每轮重建事件循环时调用，
-    /// 避免上一窗口实例残留的命中数污染新窗口的判定（评审 P3）
+    /// 避免上一窗口实例残留的命中数污染新窗口的判定
     pub fn reset_ghost_hits() {
         GHOST_HIT_COUNT.store(0, Ordering::Relaxed);
     }
@@ -140,7 +144,10 @@ mod dwm_heal {
 #[cfg(target_os = "windows")]
 const GHOST_CHECK_FRAME_INTERVAL: u32 = 2;
 
-/// 配置 egui 中文字体（加载系统字体作为 fallback）
+/// 加载系统字体作为 egui 的 fallback，补齐中文字形。
+///
+/// egui 内置字体不含 CJK 字形，缺字会渲染成豆腐块；候选窗与设置面板都
+/// 必须在建窗后立即调用。找不到可读的系统字体时保持默认字体，不 panic。
 pub fn configure_fonts(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
 
@@ -161,6 +168,10 @@ pub fn configure_fonts(ctx: &Context) {
     }
 }
 
+/// 按平台候选路径依次读取系统字体，返回第一个可读的。
+///
+/// 列表按可用性从高到低排列（微软雅黑 → 其它中文字体 → 西文字体），
+/// 至少保证界面有字体可用，字形是否含 CJK 由排序先后负责。
 fn load_system_font_data() -> Option<FontData> {
     #[cfg(target_os = "windows")]
     let paths = [
@@ -231,7 +242,7 @@ fn wgpu_configuration() -> WgpuConfiguration {
             }
             // 瞬态失败（高负载获取超时 / 窗口被遮挡最小化）：跳帧即可，
             // 逐次 warn 会以每帧一条的频率刷爆长期保留的文件日志，稀释
-            // 真正的 Lost/Outdated 线索（2026-10-27 评审 P3）
+            // 真正的 Lost/Outdated 线索
             CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => {
                 SurfaceErrorAction::SkipFrame
             }

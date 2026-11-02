@@ -1,3 +1,9 @@
+//! 输入法各进程与模块共享的数据类型、IPC 协议和状态机定义。
+//!
+//! 本 crate 被引擎、daemon、平台适配层（含 TSF DLL）与 UI 同时依赖，
+//! 因此落到这里的类型必须可序列化，且字段语义变更要兼容滚动升级
+//! （新增字段一律 `#[serde(default)]`）。
+
 use std::any::Any;
 
 mod candidate;

@@ -1,9 +1,8 @@
-//! Windows TSF 语言栏项（Language Bar Item）实现
+//! Windows TSF 语言栏项（`ITfLangBarItem`/`ITfLangBarItemButton`）：任务栏输入指示器中的托盘按钮，左键切换中英、右键弹出自定义菜单。
 //!
-//! 提供位于任务栏输入法指示器左侧的专属托盘按钮：
-//! - 仅在 Black-Hole IME 激活时显示
-//! - 不可移动（语言栏项固定位置）
-//! - 点击弹出菜单：设置、输入方案、主题、退出
+//! 平台约束：Win8+ 只显示 `GUID_LBI_INPUTMODE` 项且该项走 `OnClick` 而非 `InitMenu`，菜单须
+//! 自建 `TrackPopupMenu`（宿主窗口得属于调用线程且是前台窗口）；回调在语言栏线程上，无法请求
+//! 需应用授权文档锁的同步编辑会话，手动切换的语境基线只能延后到下一个采样点。
 
 use super::service::{apply_input_mode_toggle, caret_context_for_show};
 use super::{CLSID_BLACKHOLE_TIP, ServiceInner, lock_service, safe_com, send_ui_command_inner};
@@ -43,9 +42,9 @@ use windows_core::{
     BOOL, BSTR, GUID, IUnknown, Interface, PCSTR, PCWSTR, Ref, Result, implement, w,
 };
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 // 菜单命令 ID
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 
 const MENU_ID_SETTINGS: u32 = 1;
 const MENU_ID_PINYIN: u32 = 2;
@@ -56,9 +55,9 @@ const MENU_ID_SYSTEM: u32 = 6;
 const MENU_ID_EXIT: u32 = 7;
 const MENU_ID_AUTO_START: u32 = 9;
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 // 菜单暗色主题支持
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 
 const PREFERRED_APP_MODE_FORCE_DARK: i32 = 2;
 const PREFERRED_APP_MODE_FORCE_LIGHT: i32 = 3;
@@ -76,7 +75,11 @@ struct PreferredAppModeGuard {
 }
 
 impl PreferredAppModeGuard {
-    /// 尝试将当前进程的应用主题模式设置为 `mode`。
+    /// 尝试把当前进程的应用主题模式设为 `mode`，返回恢复用守卫。
+    ///
+    /// SetPreferredAppMode / FlushMenuThemes 是 uxtheme.dll 的未公开导出
+    /// （只有序号 135/136），只能动态解析；解析失败返回 None，菜单退回
+    /// 系统默认主题而非报错——配色不理想不应阻断右键菜单。
     fn set(mode: i32) -> Option<Self> {
         unsafe {
             let module = LoadLibraryW(w!("uxtheme.dll")).ok()?;
@@ -122,9 +125,9 @@ fn preferred_app_mode_for_theme(theme: Theme) -> i32 {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 // COM 对象：BlackHoleLangBarItem
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 
 #[implement(ITfLangBarItem, ITfLangBarItemButton, ITfSource)]
 pub(crate) struct BlackHoleLangBarItem {
@@ -137,7 +140,7 @@ impl BlackHoleLangBarItem {
     }
 
     fn send_ui_command(&self, cmd: UiCommand) {
-        // 委托公共函数:连接缺失/断开时自动重连,失败记录日志
+        // 统一走公共函数：连接缺失/断开时自动重连，失败只记日志
         send_ui_command_inner(&self.inner, cmd);
     }
 
@@ -682,9 +685,9 @@ impl BlackHoleLangBarItem_Impl {
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 // 菜单辅助函数
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 
 fn add_menu_item(menu: &ITfMenu, id: u32, flags: u32, text: &str) -> Result<()> {
     let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
@@ -720,10 +723,15 @@ fn add_submenu(menu: &ITfMenu, flags: u32, text: &str) -> Result<ITfMenu> {
     submenu.ok_or(E_FAIL.into())
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 // 图标辅助函数
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 
+/// 渲染 16×16 语言栏图标（拼音"全"/双拼"双"，英文模式"英"）。
+///
+/// 走 GDI：语言栏只接受 HICON，而 GDI 的 DrawText 不写 alpha，故用 32bpp
+/// 自顶向下 DIB 画完后再扫一遍像素——非零亮度即字形，统一替换为按主题取的
+/// 文字色并置为完全不透明，其余置全透明；否则整块背景会被画成不透明方块。
 fn render_scheme_icon(scheme: SchemeId, theme: Theme, english: bool) -> Result<HICON> {
     const SIZE: i32 = 16;
     const PX_COUNT: usize = (SIZE * SIZE) as usize;

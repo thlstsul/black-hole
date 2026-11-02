@@ -1,3 +1,9 @@
+//! TSF 光标与周围文本采样：为候选窗/徽标定位与整句补全提供坐标和上下文。
+//!
+//! 平台约束（MSDN `ITfContextView::GetTextExt`）：应用可不实现文本视图，或在布局未就绪时
+//! 返回覆盖整视图的占位矩形而不报错，故坐标按"选区 → 合成串 → GetGUIThreadInfo"降级并丢弃
+//! 占位矩形；兜底坐标来自前台窗口、可能过期，只用于定位、不写布局缓存，读不到文本即"语境未知"。
+
 use super::{ServiceInner, lock_service, send_ui_command_inner};
 use black_hole_shared::{InputContext, UiCommand};
 use std::mem;
@@ -20,10 +26,11 @@ use windows_core::{Interface, implement};
 
 /// 前文最大读取字符数（补全上下文足够即可，避免逐键开销）
 const MAX_PRECEDING_CHARS: i32 = 32;
-/// 后文最大读取字符数
+/// 后文最大读取字符数（只需覆盖光标后紧邻的少量文本）
 const MAX_FOLLOWING_CHARS: i32 = 16;
 
-/// 读取光标周围的文本，返回 (前文, 后文)，供整句补全提供上下文。
+/// 读取光标周围的文本，返回 (前文, 后文, 语境是否可信)，供整句补全与自动
+/// 切换提供上下文。
 ///
 /// 基于 TSF 编辑会话内的选区 range（合成中即光标位置）：
 /// - 前文：克隆光标 range，用 `ShiftStart` 把起点向前扩展后 `GetText`；
@@ -288,7 +295,7 @@ pub(crate) fn get_selection_caret_position(
     ctx: &ITfContext,
     composition: Option<&ITfComposition>,
 ) -> Result<(i32, i32, i32)> {
-    // Layer 1: TSF GetSelection + ITfContextView::GetTextExt
+    // Layer 1：TSF 选区 + GetTextExt（官方路径，最可靠）
     let mut sel_buf = [TF_SELECTION::default()];
     let mut fetched = 0u32;
     let hr = unsafe {
@@ -309,7 +316,7 @@ pub(crate) fn get_selection_caret_position(
         }
     }
 
-    // Layer 2: Composition range fallback
+    // Layer 2：合成串 range 兜底（选区不可用时取合成串尾/整体）
     if let Some(comp) = composition
         && let Ok(range) = unsafe { comp.GetRange() }
         && let Ok(view) = unsafe { ctx.GetActiveView() }
@@ -328,13 +335,11 @@ pub(crate) fn get_selection_caret_position(
     Err(E_FAIL.into())
 }
 
-/// Get the screen coordinates of the current caret position.
+/// 取光标屏幕坐标；TSF 取不到时回退 GetGUIThreadInfo（Layer 3）。
 ///
-/// Uses a three-layer fallback strategy:
-/// 1. `ITfContext::GetSelection` + `GetTextExt` — official TSF method, most reliable.
-/// 2. `ITfComposition::GetRange` + `GetTextExt` — fallback when selection is unavailable.
-/// 3. `GetGUIThreadInfo` — last resort for apps (e.g. Chromium / Electron) where
-///    TSF `GetTextExt` may fail.
+/// 与 [`get_selection_caret_position`] 只差这层兜底：Chromium / Electron 等
+/// 应用的 GetTextExt 常失败，需要系统级回退才能给候选窗定位。兜底坐标来自
+/// 前台窗口，跨进程时可能过期/错误，故只用于候选窗锚定，不写入布局缓存。
 pub(crate) fn get_caret_position(
     ec: u32,
     ctx: &ITfContext,
@@ -370,7 +375,7 @@ pub(crate) fn get_candidate_position(
     get_caret_position(ec, ctx, composition)
 }
 
-/// Get caret position via `GetGUIThreadInfo` Windows API.
+/// 用 GetGUIThreadInfo 取前台窗口的光标位置（Layer 3 兜底）。
 ///
 /// `require_own_thread`：仅当光标窗口属于当前线程时才返回坐标。徽标 Show
 /// 路径必须开启——焦点切换通知期间前台窗口可能尚未完成切换，旧窗口的光标
@@ -428,9 +433,9 @@ pub(crate) fn get_own_thread_caret_position() -> Result<(i32, i32, i32)> {
     get_caret_position_via_gui_thread_info_impl(true)
 }
 
-// ---------------------------------------------------------------------------
-// Edit session used by ITfTextLayoutSink to query updated caret position
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
+// ITfTextLayoutSink 触发的位置查询编辑会话
+// ------------------------------------------------------------------
 
 #[implement(ITfEditSession)]
 pub(crate) struct LayoutChangeEditSession {
@@ -442,8 +447,6 @@ pub(crate) struct LayoutChangeEditSession {
 
 impl ITfEditSession_Impl for LayoutChangeEditSession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
-        // 使用会话携带的源 context（发起时的聚焦 context）：会话排队/执行
-        // 期间锁内 context 可能已被 OnSetFocus 等路径覆写
         let ctx = self.context.clone();
         let comp = {
             let inner = lock_service(&self.inner_arc);

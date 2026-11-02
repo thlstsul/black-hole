@@ -1,3 +1,8 @@
+//! 设置面板窗口（egui）：主题 / 方案 / 候选窗 / 按键绑定 / 自动切换 / LLM。
+//!
+//! 修改即时生效并自动落盘；按键绑定是文本输入，仅在失焦时提交以避免
+//! 半输入状态被持久化。daemon 为后台进程，面板拉起后需主动抢占前台
+//! （见 force_foreground）。
 use black_hole_platform::auto_start::set_auto_start;
 use black_hole_shared::{
     CandidateWindowSettings, KeyBindings, LlmCompletionSettings, SchemeId, Settings, Theme,
@@ -34,6 +39,7 @@ pub struct SettingsPanelApp {
     applied_theme: Option<(Theme, bool)>,
     /// 反馈文字与是否成功（成功用调色板的 success，失败用 error）
     feedback: Option<(String, bool)>,
+    /// 反馈剩余展示时长（秒），按帧间隔递减到 0 后清除
     feedback_timer: f64,
     /// 打开面板后强制窗口前台聚焦（Windows 前台锁需逐帧重试）
     focus_retries: u32,
@@ -57,7 +63,7 @@ impl SettingsPanelApp {
     fn show_feedback(&mut self, msg: impl Into<String>, ok: bool) {
         let icon = if ok { "✓" } else { "✗" };
         self.feedback = Some((format!("{} {}", icon, msg.into()), ok));
-        self.feedback_timer = 3.0; // 显示 3 秒
+        self.feedback_timer = 3.0;
     }
 
     /// 持久化当前设置到磁盘；失败时给出反馈（成功时静默，避免频繁打扰）
@@ -184,7 +190,6 @@ impl App for SettingsPanelApp {
                 ui.heading("黑洞输入法设置");
                 ui.add_space(16.0);
 
-                // 收集本帧是否有设置被修改；修改后立即落盘（实时生效 + 自动保存）
                 let (changed, bindings_commit) = self.settings_groups(ui);
                 // 设置被修改后立即落盘（实时生效 + 自动保存）
                 if changed {
@@ -221,7 +226,8 @@ impl App for SettingsPanelApp {
                         palette.error_text
                     };
                     ui.label(RichText::new(msg).color(color));
-                    // egui 的 RequestRepaint 确保动画持续刷新
+                    // 反馈可见期间持续请求重绘：无输入时 egui 不产生新帧，
+                    // 停止请求会让倒计时卡住、反馈永不消失
                     ctx.request_repaint();
                 }
             });

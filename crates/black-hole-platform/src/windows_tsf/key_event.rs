@@ -1,3 +1,9 @@
+//! TSF 按键路径：把 OnTestKeyDown/OnKeyDown 的虚拟键转成 `KeyEvent`，采样语境后经 IPC 送入 daemon 引擎并应用结果。
+//!
+//! 平台约束：主体在 `ITfEditSession::DoEditSession` 内、宿主 UI 线程上执行，任何等待（sleep
+//! 重试、跨线程 COM 调用）都会卡住宿主；TSF 读取一律锁外完成且只重试一次，OnTestKeyDown
+//! 已承诺消费的按键必须继续消费——放行会让应用重投按键、原始字符泄漏。
+
 use super::auto_switch::apply_auto_mode_toggle;
 use super::caret::{
     get_caret_position_via_gui_thread_info, get_selection_caret_position, read_surrounding_text,
@@ -42,7 +48,8 @@ pub(crate) fn should_retry_read(entry: u64, current: u64, retried: bool) -> bool
     !retried && context_changed(entry, current)
 }
 
-// External Win32 functions not provided by the windows crate
+// windows crate 未导出的 Win32 函数：ToUnicode/GetKeyboardState 用于把虚拟
+// 键按当前键盘状态解成字符，缺了它们只能处理数字/字母键。
 unsafe extern "system" {
     fn MapVirtualKeyW(uCode: u32, uMapType: u32) -> u32;
     fn GetKeyboardState(lpKeyState: *mut u8) -> BOOL;
@@ -56,7 +63,11 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Convert a Win32 virtual-key code into our internal `KeyEvent` representation.
+/// 把 Win32 虚拟键码转换成内部 `KeyEvent`（键名、修饰键、按下/松开）。
+///
+/// 先用 ToUnicode 按当前键盘状态解出字符（布局相关键如标点只能这样得到），
+/// 解不出时对数字/字母按 VK 码直接回退——拉丁布局下二者等价，可覆盖输入法
+/// 未加载字符表的情形；其余不可打印键返回 None，交由应用自行处理。
 pub(crate) fn virtual_key_to_key_event(
     vk: VIRTUAL_KEY,
     _wparam: WPARAM,
@@ -135,9 +146,9 @@ pub(crate) fn virtual_key_to_key_event(
     })
 }
 
-// ---------------------------------------------------------------------------
-// EditSession for key handling
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
+// 按键处理编辑会话
+// ------------------------------------------------------------------
 
 #[implement(ITfEditSession)]
 pub(crate) struct KeyHandlerEditSession {
@@ -166,7 +177,7 @@ impl ITfEditSession_Impl for KeyHandlerEditSession_Impl {
     }
 }
 
-/// Handle key event with automatic IPC reconnection support.
+/// 处理按键事件；IPC 失败时清连接并限频重连，重连成功才重试一次。
 ///
 /// 注意：此函数在宿主程序 UI 线程（TSF DoEditSession）上执行，
 /// daemon 不可用时不允许 sleep 重试，否则会卡住宿主程序。
@@ -380,7 +391,8 @@ fn send_key_event(
         .map_err(|_| E_UNEXPECTED.into())
 }
 
-/// Internal key event handling logic (assumes connection exists).
+/// 按键处理主体（调用方保证 IPC 连接存在）：快照 → 锁外采样 → 自动切换
+/// 评估 → 单请求单响应 → 应用结果。
 ///
 /// 快照重试语义：不持锁 TSF 读取窗口内可能发生合成/焦点等语境变更导致快照
 /// 过期，有界重试一次；重试后版本仍变化时接受第二次快照继续消费——
