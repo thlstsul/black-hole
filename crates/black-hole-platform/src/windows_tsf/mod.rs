@@ -191,6 +191,11 @@ pub(crate) fn get_dll_instance() -> Option<HINSTANCE> {
 pub(crate) struct IpcConnection {
     pub(crate) writer: IpcStream,
     pub(crate) reader: IpcStream,
+    /// 只写不读的 `PIPE_NOWAIT` 副连接（见 [`IpcStream::set_write_nowait`]）：
+    /// 供钩子等禁止阻塞路径发送 `ResetNoWait`，写满即失败不阻塞宿主线程。
+    /// 与主连接分离是因为 `PIPE_NOWAIT` 会把读端变成非阻塞，主连接的
+    /// 请求-响应读写依赖阻塞读。None 表示副连接建立失败，钩子路径放弃重置。
+    pub(crate) nowait_writer: Option<IpcStream>,
     pub(crate) resp_buf: Vec<u8>,
     pub(crate) send_buf: Vec<u8>,
 }
@@ -200,6 +205,10 @@ pub(crate) struct ServiceInner {
     pub(crate) ipc_conn: Option<IpcConnection>,
     /// 上次尝试重连的时间戳，用于限制重连频率（daemon 不可用时避免不断重连）。
     pub(crate) last_reconnect_attempt: Option<Instant>,
+    /// 管道服务端（daemon）进程 ID：连接时由 `GetNamedPipeServerProcessId` 取得。
+    /// 鼠标钩子据此判断左键落点是否在输入法自己的窗口（候选窗/设置窗，均属
+    /// daemon 进程）上——点击那些窗口是选词操作，不得当成"点了窗外"取消合成。
+    pub(crate) daemon_pid: Option<u32>,
     /// 徽标按发送端视角是否可见：Show 置真，任何 Hide 置假
     /// （SetInputMode* 仅同步字样不改显隐，不改标志）。供英文直输 Hide
     /// 的源侧去重（已隐藏时逐键发 Hide 是纯 IPC 开销）
@@ -275,6 +284,7 @@ impl ServiceInner {
         Self {
             ipc_conn: None,
             last_reconnect_attempt: None,
+            daemon_pid: None,
             indicator_visible: false,
             thread_mgr: None,
             client_id: 0,
@@ -432,10 +442,22 @@ pub(crate) fn try_reconnect_ipc(inner_arc: &Arc<Mutex<ServiceInner>>) -> bool {
                 Ok(r) => r,
                 Err(_) => return false,
             };
+            // 只写副连接：失败不致命，钩子路径届时放弃重置（与连接缺失同一取舍）
+            let nowait_writer = IpcStream::connect(IPC_PIPE_NAME)
+                .and_then(|s| {
+                    s.set_write_nowait()?;
+                    Ok(s)
+                })
+                .map_err(|e| warn!("try_reconnect_ipc: nowait conn failed: {}", e))
+                .ok();
+            // 记录服务端进程 ID（鼠标钩子判断落点是否在候选窗/设置窗上）
+            let daemon_pid = stream.server_process_id();
             let mut inner = lock_service(inner_arc);
+            inner.daemon_pid = daemon_pid;
             inner.ipc_conn = Some(IpcConnection {
                 writer: stream,
                 reader,
+                nowait_writer,
                 resp_buf: Vec::with_capacity(4096),
                 send_buf: Vec::with_capacity(4096),
             });
@@ -508,7 +530,11 @@ pub(crate) fn send_ui_command_inner(inner_arc: &Arc<Mutex<ServiceInner>>, cmd: U
             Ok(()) => true,
             Err(e) => {
                 warn!("send_ui_command_inner: send failed: {}", e);
+                // 连接作废时同步清空服务端进程 ID，与 disconnect_ipc 一致：
+                // 残留的旧 pid 会让鼠标钩子误判落点窗口归属（daemon 重启后
+                // 进程 ID 已变，旧 pid 可能匹配到无关窗口）
                 inner.ipc_conn = None;
+                inner.daemon_pid = None;
                 false
             }
         }
@@ -713,6 +739,13 @@ fn handle_ipc_client(
                 let result = send_engine(EngineCommand::Reset)?;
                 let _ = ui_tx.send(UiCommand::HideCandidates);
                 write_response(&mut writer, &mut buf, result)?;
+            }
+            IpcRequest::ResetNoWait => {
+                // fire-and-forget 重置（见 IpcRequest::ResetNoWait）：引擎响应
+                // 仍由本线程经 send_engine 消费，避免在共享 platform_rx 中残留
+                // 一帧响应、被下一次按键请求误读；只是不回写客户端
+                let _ = send_engine(EngineCommand::Reset);
+                let _ = ui_tx.send(UiCommand::HideCandidates);
             }
             IpcRequest::UiCommand(ui_cmd) => {
                 // 跨进程 Show/Hide 仲裁：连接间 IPC 到达顺序无保证。

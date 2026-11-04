@@ -1,4 +1,5 @@
-//! WH_KEYBOARD_LL 全局键盘钩子：检测单独 Ctrl 的按下/松开并切换中英文模式。
+//! 全局低层钩子：键盘钩子检测单独 Ctrl 的按下/松开并切换中英文模式；鼠标
+//! 钩子在左键落在输入法窗口之外时取消合成（等价 Esc）。
 //!
 //! Chrome 等应用不把修饰键事件转发给 TSF 的 `ITfKeyEventSink`，故改用低层钩子直接读物理键；
 //! 钩子只观察、从不消费按键。回调跑在安装钩子的线程上，而全局钩子会把每次按键投递给所有装有
@@ -10,15 +11,16 @@ use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_LCONTROL, VK_RCONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT,
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
+    MSLLHOOKSTRUCT, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WindowFromPoint,
 };
 
-use super::service::{apply_input_mode_toggle, caret_context_for_show};
+use super::service::{BlackHoleTextService, apply_input_mode_toggle, caret_context_for_show};
 use super::{ServiceInner, locked};
 use super::{
     gesture_consume_release, gesture_ctrl_pressed, gesture_other_key_pressed, send_ui_command_inner,
@@ -31,6 +33,8 @@ use tracing::{debug, warn};
 static ACTIVE_SERVICES: Mutex<Option<HashMap<u32, Weak<Mutex<ServiceInner>>>>> = Mutex::new(None);
 /// 已安装的钩子句柄（进程内只安装一次），用 usize 存储避免裸指针的 Send/Sync 问题。
 static HOOK: Mutex<Option<usize>> = Mutex::new(None);
+/// 已安装的鼠标钩子句柄（同上）
+static MOUSE_HOOK: Mutex<Option<usize>> = Mutex::new(None);
 /// 当前进程内 Ctrl 是否处于按下状态，用于过滤按住时的自动重复按下事件。
 static CTRL_DOWN: Mutex<bool> = Mutex::new(false);
 /// 进程内持有 TSF 键盘前台焦点的线程集合，以及最近一次获得焦点的线程。
@@ -121,19 +125,31 @@ pub(crate) fn unregister_service(thread_id: u32) {
             true
         }
     };
-    if empty
-        && let Ok(mut hook_guard) = HOOK.lock()
-        && let Some(raw) = hook_guard.take()
-    {
-        let hook = HHOOK(raw as *mut c_void);
-        unsafe {
-            let _ = UnhookWindowsHookEx(hook);
+    if empty {
+        uninstall_hooks();
+    }
+}
+
+/// 安装低层钩子（进程内幂等）：键盘（Ctrl 切换）与鼠标（点击窗外取消合成）。
+fn install_hook() {
+    install_keyboard_hook();
+    install_mouse_hook();
+}
+
+/// 卸载全部低层钩子（进程内最后一个实例注销时调用）
+fn uninstall_hooks() {
+    for lock in [&HOOK, &MOUSE_HOOK] {
+        let Ok(mut guard) = lock.lock() else { continue };
+        if let Some(raw) = guard.take() {
+            unsafe {
+                let _ = UnhookWindowsHookEx(HHOOK(raw as *mut c_void));
+            }
         }
     }
 }
 
 /// 安装 WH_KEYBOARD_LL 钩子（进程内幂等）。
-fn install_hook() {
+fn install_keyboard_hook() {
     let mut guard = match HOOK.lock() {
         Ok(g) => g,
         Err(_) => return,
@@ -155,6 +171,32 @@ fn install_hook() {
             *guard = Some(h.0 as usize);
         }
         Err(e) => warn!("Failed to install WH_KEYBOARD_LL hook: {}", e),
+    }
+}
+
+/// 安装 WH_MOUSE_LL 钩子（进程内幂等）。
+fn install_mouse_hook() {
+    let mut guard = match MOUSE_HOOK.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    if guard.is_some() {
+        return;
+    }
+    let hook = unsafe {
+        SetWindowsHookExW(
+            WH_MOUSE_LL,
+            Some(mouse_hook_proc),
+            Option::<HINSTANCE>::None,
+            0,
+        )
+    };
+    match hook {
+        Ok(h) => {
+            debug!("WH_MOUSE_LL hook installed");
+            *guard = Some(h.0 as usize);
+        }
+        Err(e) => warn!("Failed to install WH_MOUSE_LL hook: {}", e),
     }
 }
 
@@ -207,6 +249,85 @@ unsafe extern "system" fn keyboard_hook_proc(
         }
     }
     unsafe { CallNextHookEx(None, ncode, wparam, lparam) }
+}
+
+/// 低层鼠标钩子回调：左键落在输入法窗口（候选窗/设置窗）之外时取消合成。
+///
+/// 为什么需要它：TSF 只在焦点切换或应用自己结束合成时通知输入法；在同一文档
+/// 内点击其它位置时既不失焦、很多应用也不结束合成，行内编码会留在输入框里，
+/// 随后被应用当成普通文本提交。低层钩子在应用处理该点击**之前**运行，可先
+/// 清空编码（等价 Esc）再让点击照常生效。钩子只观察、从不消费点击。
+unsafe extern "system" fn mouse_hook_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // ncode < 0 时必须无条件转发给下一个钩子。
+    //
+    // 只认 WM_LBUTTONDOWN：WH_MOUSE_LL 从不投递双击消息（`WM_LBUTTONDBLCLK`
+    // 由窗口过程在系统判定双击后合成），连击的第二次同样以 WM_LBUTTONDOWN
+    // 到达，不会漏判
+    if ncode >= 0 && wparam.0 as u32 == WM_LBUTTONDOWN {
+        // 安全性：低层鼠标钩子回调的 lparam 保证指向有效的 MSLLHOOKSTRUCT。
+        let pt = unsafe { (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt };
+        on_outside_click(pt);
+    }
+    unsafe { CallNextHookEx(None, ncode, wparam, lparam) }
+}
+
+/// 左键落点判定与取消收尾：落在 daemon 自己的窗口上（点候选窗选词、点设置
+/// 面板）不处理，其余位置按 Esc 收尾（清空行内编码、重置引擎、收起候选窗）。
+///
+/// 不使用阻塞锁：按键路径会持实例锁跨同步 IPC，钩子回调里等待会拖慢宿主
+/// 输入；拿不到锁说明正有按键在处理，放弃本次（应用随后结束合成仍有既有收尾）。
+///
+/// 只处理钩子线程（STA 所有者）上的实例：收尾要读合成对象并请求同步编辑
+/// 会话，跨线程调用 TSF 接口只能等 COM 封送，低层钩子回调里禁止（同
+/// [`on_ctrl_released`] 的焦点校验）。多实例进程里其它线程的窗口点击照旧由
+/// 应用自身的合成结束收尾。
+fn on_outside_click(pt: POINT) {
+    let Some((target_tid, inner)) = foreground_service() else {
+        return;
+    };
+    if target_tid != unsafe { GetCurrentThreadId() } {
+        return;
+    }
+    // 无进行中的合成时无事可做：既不重置引擎也不重复收发候选窗命令
+    let Ok(guard) = inner.try_lock() else {
+        return;
+    };
+    let composition = guard.composition.clone();
+    let daemon_pid = guard.daemon_pid;
+    drop(guard);
+    let Some(composition) = composition else {
+        return;
+    };
+    // 判活探测必须在锁外：GetRange 是跨封送 COM 调用，持 ServiceInner 锁
+    // 调用有锁序倒置风险（见 mod.rs）。探活失败（死合成）说明应用已终止
+    // 合成，OnCompositionTerminated 会兜底收尾，此处直接放弃。
+    if unsafe { composition.GetRange().is_err() } {
+        return;
+    }
+    if click_on_process_window(pt, daemon_pid) {
+        return;
+    }
+    debug!("hook: left click outside IME windows, cancelling composition");
+    // 走 fire-and-forget 收尾：钩子运行在宿主 GUI 线程上，不能阻塞等
+    // daemon 的 Reset 响应（见 send_reset_nowait）
+    BlackHoleTextService::new_for_sink(inner).send_reset_nowait();
+}
+
+/// 落点窗口是否属于指定进程（daemon 的候选窗/设置窗）；`pid` 未知时按"非
+/// 输入法窗口"处理。
+fn click_on_process_window(pt: POINT, pid: Option<u32>) -> bool {
+    let Some(pid) = pid else {
+        return false;
+    };
+    let hwnd = unsafe { WindowFromPoint(pt) };
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut win_pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+    }
+    win_pid == pid
 }
 
 /// 前台窗口必须属于本进程，返回其所属线程 id；否则返回 None。

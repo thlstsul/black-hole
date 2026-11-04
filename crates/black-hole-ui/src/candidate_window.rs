@@ -10,7 +10,7 @@ use super::mode_indicator::{
 };
 use super::*;
 use black_hole_shared::InputContext;
-use eframe::egui::InnerResponse;
+use eframe::egui::{InnerResponse, Visuals};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -179,11 +179,41 @@ impl ImeUiApp {
         self.cached_hwnd = Some(h.hwnd.get() as usize);
         self.cached_hwnd
     }
+
+    /// 补齐候选窗的 WS_EX_NOACTIVATE 样式（每帧检查，缺失即补）。
+    ///
+    /// 候选窗是独立顶层窗口，默认被点击时会激活：宿主应用随即失去 TSF
+    /// 键盘焦点，走失焦路径重置引擎并收起候选窗——表现为"点在候选窗
+    /// 自己身上反而把候选窗关掉"。加上该样式后点击不再转移焦点。
+    /// 必须逐帧检查：winit 每次应用窗口标志（显隐/置顶等）都会按自身
+    /// 状态重写 GWL_EXSTYLE，只设一次会被下一次显示抹掉。
+    #[cfg(target_os = "windows")]
+    fn ensure_no_activate_style(&mut self, frame: &Frame) {
+        let Some(hwnd_raw) = self.ensure_hwnd(frame) else {
+            return;
+        };
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        unsafe {
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if ex_style & WS_EX_NOACTIVATE.0 as isize == 0 {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_NOACTIVATE.0 as isize);
+            }
+        }
+    }
 }
 
 impl App for ImeUiApp {
+    /// 取当前主题的 base_100，与帧填充色一致（返回值需为 gamma 空间，egui 的要求）。
+    fn clear_color(&self, _visuals: &Visuals) -> [f32; 4] {
+        let theme = self.state.lock().unwrap().theme;
+        theme::palette(theme).base_100.to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut Frame) {
         let ctx = ui.ctx().clone();
+
+        #[cfg(target_os = "windows")]
+        self.ensure_no_activate_style(frame);
 
         // 显示器枚举（winit 系统调用）不持锁执行：命令线程处理每条
         // UiCommand 都要取同一把锁，持锁枚举会把进行中的命令阻塞整个
@@ -250,6 +280,13 @@ impl App for ImeUiApp {
         // 窗口），会误判 DWM 幽灵态，故跳过本帧抽检
         let geometry_pending = !pending_cmds.is_empty();
         for cmd in pending_cmds {
+            // 显示命令会让 winit 按自身标志重写 GWL_EXSTYLE（丢掉
+            // WS_EX_NOACTIVATE）：立即排一帧补回样式，避免点击候选窗的
+            // 窗口期被误当成"激活并关窗"
+            #[cfg(target_os = "windows")]
+            if matches!(cmd, ViewportCommand::Visible(true)) {
+                ctx.request_repaint();
+            }
             ctx.send_viewport_cmd(cmd);
         }
 
@@ -572,13 +609,10 @@ fn run_candidate_window_inner(
     #[cfg(not(target_os = "windows"))]
     let event_loop_builder: Option<EventLoopBuilderHook> = None;
 
-    // 注意：候选窗不要实现 `App::clear_color`（保持默认的透明），最终画面
-    // 靠应用透明视口 + `EguiFrame::corner_radius` 得到真正的圆角窗口；
-    // 一旦把清屏色改成不透明底色，圆角外区域会被填成方块。
     let options = NativeOptions {
         viewport: ViewportBuilder::default()
             .with_decorations(false)
-            .with_transparent(true)
+            .with_transparent(false)
             .with_always_on_top()
             .with_active(false)
             .with_resizable(false)

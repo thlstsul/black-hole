@@ -245,7 +245,6 @@ impl App for SettingsPanelApp {
     /// （透明），在非透明视口上会被合成为黑色，浅色主题下正文几乎不可读。
     ///
     /// 返回值需为 gamma 空间的 0-1 值（egui 对 `App::clear_color` 的要求）。
-    /// 候选窗不能照搬，它靠透明清屏色呈现圆角，见 `candidate_window`。
     fn clear_color(&self, visuals: &Visuals) -> [f32; 4] {
         visuals.window_fill.to_normalized_gamma_f32()
     }

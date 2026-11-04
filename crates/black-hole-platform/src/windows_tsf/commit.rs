@@ -3,6 +3,14 @@
 //! 文档写入都在调用方已进入的编辑会话（`ec`）内进行——TSF 禁止会话外改文档；
 //! 写入后必须显式重设选区，否则部分文本存储（如记事本的 RichEdit）不跟踪早先
 //! 设置的选区端点，光标会停在新文本之前。收尾还要反注册 layout sink 并补报光标。
+//!
+//! **不变量**：凡是结束本服务自己持有的合成，**必须先
+//! `ServiceInner::composition.take()` 再调用 `EndComposition`**。TSF 会在
+//! `EndComposition` 内部回调 `OnCompositionTerminated`，而该回调以"记录中
+//! 是否还有合成对象"区分自身收尾与应用主动终止（见 service.rs 的
+//! `on_composition_terminated_body`）：记录已置空 → 自身收尾，不重置引擎；
+//! 记录仍在 → 应用主动终止，需重置引擎并收起候选窗。漏掉 take 会让自身收尾
+//! 被误判为外部终止，触发多余的引擎 Reset 与候选窗 Hide。
 
 use super::caret::{get_candidate_position, report_caret_after_composition_end};
 use super::service::BlackHoleTextService;
@@ -157,7 +165,8 @@ pub(crate) fn apply_result(
             if code.is_empty() {
                 let composition = {
                     let mut inner = lock_service(&inner_arc);
-                    // 清空合成：文本已变化，一并清空光标位置并作废缓存
+                    // 清空合成：文本已变化，一并清空光标位置并作废缓存。
+                    // take 先行再 EndComposition（见模块级不变量）
                     inner.last_caret_pos = None;
                     inner.context_version += 1;
                     inner.composition.take()
@@ -224,6 +233,7 @@ pub(crate) fn apply_result(
             // 抑制标志无法被消费，武装会产生滞留状态（日后开启自动切换时
             // 误吞一次无关的切换评估）。
             // 与取 composition 共用一次加锁（suppress_next_zh_to_en 是纯字段写）。
+            // take 先行再 EndComposition（见模块级不变量）
             let composition = {
                 let mut inner = lock_service(&inner_arc);
                 if *temporary_english && inner.auto_switch {
@@ -318,9 +328,12 @@ impl ITfEditSession_Impl for CommitCompositionEditSession_Impl {
 
 impl CommitCompositionEditSession_Impl {
     fn do_edit_session_body(&self, ec: u32) -> Result<()> {
+        // 先取出合成对象再结束合成：OnCompositionTerminated 以"记录中是否
+        // 还有合成对象"区分自身收尾与应用主动终止（见 service.rs），自身
+        // 结束的路径必须先置空，避免被误判为外部终止而重复重置引擎
         let (composition, ctx) = {
-            let inner = lock_service(&self.inner_arc);
-            (inner.composition.clone(), inner.context.clone())
+            let mut inner = lock_service(&self.inner_arc);
+            (inner.composition.take(), inner.context.clone())
         };
 
         if let Some(comp) = composition {
@@ -378,10 +391,12 @@ impl CancelCompositionEditSession_Impl {
     fn do_edit_session_body(&self, ec: u32) -> Result<()> {
         // 取 composition 与 context：补报光标需要 context（守卫 + 查询），
         // layout sink 的反注册由 clear_composition 返回的配对
-        // （unadvise_sink_pair）在锁外完成
+        // （unadvise_sink_pair）在锁外完成。
+        // 先取出再结束合成：OnCompositionTerminated 以"记录中是否还有合成
+        // 对象"区分自身收尾与应用主动终止（见 service.rs）
         let (composition, ctx) = {
-            let inner = lock_service(&self.inner_arc);
-            (inner.composition.clone(), inner.context.clone())
+            let mut inner = lock_service(&self.inner_arc);
+            (inner.composition.take(), inner.context.clone())
         };
 
         if let Some(comp) = composition {

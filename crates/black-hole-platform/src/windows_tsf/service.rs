@@ -42,8 +42,8 @@ use windows::Win32::UI::TextServices::{
     ITfKeystrokeMgr, ITfLangBarItem, ITfLangBarItemMgr, ITfSource, ITfTextInputProcessor,
     ITfTextInputProcessor_Impl, ITfTextLayoutSink, ITfTextLayoutSink_Impl, ITfThreadMgr,
     ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, TF_CONVERSIONMODE_ALPHANUMERIC,
-    TF_CONVERSIONMODE_NATIVE, TF_ES_ASYNC, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC, TF_LBI_ICON,
-    TF_LC_CHANGE, TfLayoutCode,
+    TF_CONVERSIONMODE_NATIVE, TF_ES_ASYNC, TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE,
+    TF_ES_SYNC, TF_LBI_ICON, TF_LC_CHANGE, TfLayoutCode,
 };
 use windows_core::{BOOL, GUID, Interface, Ref, Result, implement};
 
@@ -181,6 +181,7 @@ impl BlackHoleTextService {
     fn disconnect_ipc(&self) {
         let mut inner = lock_service(&self.inner);
         inner.ipc_conn = None;
+        inner.daemon_pid = None;
         inner.composition = None;
         inner.context_version += 1;
         inner.active = false;
@@ -196,31 +197,99 @@ impl BlackHoleTextService {
     ///
     /// 会请求同步编辑会话（结束合成），因此**不得在编辑会话内调用**——
     /// 自动切换路径见 [`Self::on_auto_mode_toggled`]（只重置引擎）。
-    fn send_reset(&self, preserve_input: bool) {
+    pub(crate) fn send_reset(&self, preserve_input: bool) {
+        self.send_reset_impl(preserve_input, true);
+    }
+
+    /// 低层鼠标钩子路径的取消清空：与 `send_reset(false)` 相同（清空行内
+    /// 编码、重置引擎、收起候选窗），但**不等待 daemon 的 Reset 响应**，
+    /// 且不阻塞等服务锁。
+    ///
+    /// 钩子回调运行在宿主 GUI 线程上：等待 daemon 应答、等待按键路径持有的
+    /// 服务锁（其持锁跨同步 IPC）都会拖慢甚至卡住宿主输入。拿不到锁说明正有
+    /// 按键在处理，放弃本次收尾（应用随后处理这次点击仍有既有收尾路径）。
+    pub(crate) fn send_reset_nowait(&self) {
+        self.send_reset_impl(false, false);
+    }
+
+    /// `send_reset` / `send_reset_nowait` 的公共实现。
+    /// `wait_reset` 决定是否阻塞等待 daemon 的 Reset 响应（见
+    /// [`Self::send_engine_reset_locked`] 与 [`Self::send_engine_reset_nowait_locked`]）。
+    fn send_reset_impl(&self, preserve_input: bool, wait_reset: bool) {
         let (ctx_opt, client_id) = {
-            let mut inner = lock_service(&self.inner);
-            Self::send_engine_reset_locked(&mut inner);
+            let mut inner = if wait_reset {
+                lock_service(&self.inner)
+            } else {
+                // try_lock：钩子路径禁止阻塞（见 send_reset_nowait 文档）
+                match try_lock_service(&self.inner) {
+                    Some(guard) => guard,
+                    None => return,
+                }
+            };
+            if wait_reset {
+                Self::send_engine_reset_locked(&mut inner);
+            } else {
+                Self::send_engine_reset_nowait_locked(&mut inner);
+            }
             (inner.context.clone(), inner.client_id)
         };
 
-        if let Some(ctx) = ctx_opt {
-            let edit_session: ITfEditSession = if preserve_input {
-                CommitCompositionEditSession {
-                    inner_arc: self.inner.clone(),
-                }
-                .into()
-            } else {
-                CancelCompositionEditSession {
-                    inner_arc: self.inner.clone(),
-                }
-                .into()
-            };
-            let _ = unsafe {
-                ctx.RequestEditSession(client_id, &edit_session, TF_ES_SYNC | TF_ES_READWRITE)
-            };
-        }
+        Self::request_clear_edit_session(
+            &self.inner,
+            ctx_opt,
+            client_id,
+            preserve_input,
+            wait_reset,
+        );
 
-        self.send_ui_command(UiCommand::HideCandidates);
+        // nowait（钩子）路径不再额外发送 HideCandidates：daemon 对
+        // ResetNoWait 的处理已自带 HideCandidates（见 mod.rs 的 IPC 分发），
+        // 而此处 send_ui_command 内部是阻塞 lock_service + 阻塞式
+        // ensure_ipc_connection（可能重连），会架空钩子回调"不阻塞等服务锁、
+        // 不等待 IPC"的契约。连接缺失时本次重置整体放弃（见
+        // send_reset_nowait 文档的既有取舍）。
+        if wait_reset {
+            self.send_ui_command(UiCommand::HideCandidates);
+        }
+    }
+
+    /// 请求结束/提交合成的编辑会话（清空行内编码）。
+    ///
+    /// 钩子（nowait）路径用 ASYNCDONTCARE：TF_ES_SYNC 在钩子回调上下文
+    /// 中大概率因应用未分发消息而 TS_E_SYNCHRONOUS 失败，且等待文档锁
+    /// 会阻塞宿主 GUI 线程（LowLevelHooksTimeout 可致钩子被摘除）。
+    /// ASYNCDONTCARE 允许 TSF 能同步授予就同步执行、否则排队异步执行，
+    /// 请求本身不阻塞；异步会话在应用线程上运行，其中的 lock_service
+    /// 阻塞不再发生在钩子回调内。失败时记日志：清空将延后到
+    /// OnCompositionTerminated 兜底（应用处理点击终止合成时触发）。
+    fn request_clear_edit_session(
+        inner_arc: &Arc<Mutex<ServiceInner>>,
+        ctx_opt: Option<ITfContext>,
+        client_id: u32,
+        preserve_input: bool,
+        wait_reset: bool,
+    ) {
+        let Some(ctx) = ctx_opt else { return };
+        let edit_session: ITfEditSession = if preserve_input {
+            CommitCompositionEditSession {
+                inner_arc: inner_arc.clone(),
+            }
+            .into()
+        } else {
+            CancelCompositionEditSession {
+                inner_arc: inner_arc.clone(),
+            }
+            .into()
+        };
+        let flags = if wait_reset {
+            TF_ES_SYNC | TF_ES_READWRITE
+        } else {
+            TF_ES_ASYNCDONTCARE | TF_ES_READWRITE
+        };
+        let hr = unsafe { ctx.RequestEditSession(client_id, &edit_session, flags) };
+        if let Err(e) = hr {
+            debug!("RequestEditSession(flags={flags:?}) failed: {e}");
+        }
     }
 
     /// 只重置引擎并收起候选窗：**不请求编辑会话**，可在编辑会话（
@@ -240,6 +309,24 @@ impl BlackHoleTextService {
             let request = IpcRequest::Reset;
             let _ = send_request_buf(&mut conn.writer, &request, &mut conn.send_buf);
             let _ = read_response(&mut conn.reader, &mut conn.resp_buf);
+        }
+    }
+
+    /// 向引擎发送 Reset 且**不等待响应**（调用方持有 inner 锁）。
+    ///
+    /// 供低层鼠标钩子回调使用：`send_engine_reset_locked` 的 `read_response`
+    /// 会阻塞宿主 GUI 线程直到 daemon 处理完 Reset。此变体只发不读（daemon
+    /// 不回写响应，见 `IpcRequest::ResetNoWait`），管道状态不会错位。
+    ///
+    /// 写入走专用的 `PIPE_NOWAIT` 副连接（见 [`IpcConnection::nowait_writer`]）：
+    /// 即使 daemon 繁忙到主管道缓冲写满，`WriteFile` 也立即失败而非阻塞钩子
+    /// 回调（Windows 可能因 LowLevelHooksTimeout 摘除钩子）。
+    fn send_engine_reset_nowait_locked(inner: &mut ServiceInner) {
+        if let Some(ref mut conn) = inner.ipc_conn
+            && let Some(ref mut nowait) = conn.nowait_writer
+        {
+            let request = IpcRequest::ResetNoWait;
+            let _ = send_request_buf(nowait, &request, &mut conn.send_buf);
         }
     }
 
@@ -1118,26 +1205,85 @@ impl BlackHoleTextService_Impl {
 impl ITfCompositionSink_Impl for BlackHoleTextService_Impl {
     fn OnCompositionTerminated(
         &self,
-        _ecwrite: u32,
-        _pcomposition: Ref<'_, ITfComposition>,
+        ecwrite: u32,
+        pcomposition: Ref<'_, ITfComposition>,
     ) -> Result<()> {
-        safe_com(|| self.on_composition_terminated_body())
+        safe_com(|| self.on_composition_terminated_body(ecwrite, pcomposition.to_owned()))
     }
 }
 
 impl BlackHoleTextService_Impl {
-    fn on_composition_terminated_body(&self) -> Result<()> {
-        let pending = {
-            let mut inner = lock_service(&self.inner);
-            inner.composition = None;
-            // 应用主动终止合成（Esc/点击等绕过 Commit/Cancel 编辑会话）：
-            // 与 commit.rs 的合成结束路径保持一致，同步清空光标位置并作废缓存
-            inner.last_caret_pos = None;
-            inner.context_version += 1;
-            inner.take_layout_sink()
+    fn on_composition_terminated_body(
+        &self,
+        ecwrite: u32,
+        composition_arg: Option<ITfComposition>,
+    ) -> Result<()> {
+        // try_lock 与下方重置段一致：本回调可能由应用在持有 TSF 内部锁时触发，
+        // 阻塞等待按键路径持有的 inner 锁（其持锁跨同步 IPC）有锁序倒置风险。
+        // 拿不到锁说明正有按键在处理，其自身路径会完成收尾，此处放弃。
+        let Some(mut inner) = try_lock_service(&self.inner) else {
+            return Ok(());
         };
+        // 以"记录中是否还有合成对象"区分终止来源：本文服务自己结束合成
+        // 的路径都先 take 再 EndComposition（见 commit.rs 模块级不变量），
+        // 此处为 None；应用主动终止合成（点击文档其它位置等）时记录仍在，
+        // 为 Some。
+        //
+        // 刻意不用 `no_active_composition` / `GetRange` 的"有效性"判定：
+        // 本回调触发时合成已被终止，range 是否仍可查询取决于宿主实现，
+        // 有效性不是可靠信号；而"记录有无"由自身路径的 take 先行保证，
+        // 是确定性的判据。死合成（GetRange 失败）的记录同样在此被 take
+        // 清空，与其它路径的清理时机一致。
+        //
+        // 外部终止后引擎仍停留在合成态，必须重置并收起候选窗——同一窗口
+        // 内的点击不触发 TSF 失焦，失焦路径收不到，候选窗会一直停在屏幕上
+        // （表现为"点候选窗外不关、点候选窗自己反而被失焦路径关掉"）。
+        let externally_terminated = inner.composition.take().is_some();
+        // 与 commit.rs 的合成结束路径保持一致，同步清空光标位置并作废缓存
+        inner.last_caret_pos = None;
+        inner.context_version += 1;
+        let pending = inner.take_layout_sink();
+        drop(inner);
         unadvise_sink_pair(pending);
+        if externally_terminated {
+            Self::clear_external_composition(ecwrite, composition_arg);
+            Self::reset_engine_nowait_if_idle(&self.inner);
+        }
         Ok(())
+    }
+
+    /// 清空被外部终止的合成文本（Esc 取消路径的一致行为）。
+    ///
+    /// 失焦/应用终止合成时 TSF 会把编码文本固化进文档（表现为"切走焦点后
+    /// 输入框残留已打字符"），不主动清空则 Esc 与失焦行为不一致。回调自带
+    /// 写 cookie（ecwrite），可在回调内直接改写合成 range，无需再请求
+    /// 编辑会话（焦点通知期间 TF_ES_SYNC 会话会失败，这正是此前文本
+    /// 残留的根因）。range 在终止后是否仍可查询取决于宿主实现，失败
+    /// 则放弃（文本已固化为普通文本，此时清空会误删用户内容）。
+    fn clear_external_composition(ecwrite: u32, composition_arg: Option<ITfComposition>) {
+        if let Some(comp) = composition_arg {
+            let _ = (|| -> Result<()> {
+                let range = unsafe { comp.GetRange()? };
+                unsafe { range.SetText(ecwrite, 0, &[])? };
+                Ok(())
+            })();
+        }
+    }
+
+    /// 外部终止后重置引擎并收起候选窗（best-effort）。
+    ///
+    /// 只重置引擎并收起候选窗，不请求编辑会话：合成已被应用结束。
+    /// 改用 try_lock + ResetNoWait：本回调可能由应用在持有 TSF 内部
+    /// 锁时触发，阻塞 lock_service 或同步等待 daemon 应答（原
+    /// send_engine_reset 经管道 read_response）会与按键路径（持 inner
+    /// 锁等 TSF 锁）构成锁序倒置。拿不到锁说明按键正在处理，其自身
+    /// 路径会完成重置收尾。daemon 对 ResetNoWait 的处理自带
+    /// HideCandidates，无需另发（连接缺失时放弃本次重置，与钩子路径
+    /// 同一取舍）。
+    fn reset_engine_nowait_if_idle(inner: &Mutex<ServiceInner>) {
+        if let Some(mut inner) = try_lock_service(inner) {
+            BlackHoleTextService::send_engine_reset_nowait_locked(&mut inner);
+        }
     }
 }
 
@@ -1391,10 +1537,14 @@ impl ITfThreadMgrEventSink_Impl for BlackHoleTextService_Impl {
 mod tests {
     use super::super::IpcConnection;
     use super::*;
-    use crate::ipc::{IpcListener, IpcStream, read_request, send_response_buf};
+    use crate::ipc::{
+        IpcListener, IpcStream, read_request, read_response, send_request_buf, send_response_buf,
+    };
     use black_hole_shared::{SchemeId, Theme};
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::mpsc;
     use std::thread;
+    use std::time::Duration;
 
     /// 每个测试用独立管道名（Named Pipe 无法匿名绑定，需唯一名称避免并行测试冲突）。
     fn unique_pipe_name() -> String {
@@ -1449,6 +1599,7 @@ mod tests {
         inner.ipc_conn = Some(IpcConnection {
             writer: stream.try_clone().unwrap(),
             reader: stream,
+            nowait_writer: None,
             resp_buf: Vec::with_capacity(4096),
             send_buf: Vec::with_capacity(4096),
         });
@@ -1464,6 +1615,7 @@ mod tests {
         inner.ipc_conn = Some(IpcConnection {
             writer: stream.try_clone().unwrap(),
             reader: stream,
+            nowait_writer: None,
             resp_buf: Vec::with_capacity(4096),
             send_buf: Vec::with_capacity(4096),
         });
@@ -1589,6 +1741,78 @@ mod tests {
         assert!(
             !decide_english_auto_switch(true, false, true, true, true, false, true).evaluate,
             "应用无法取得周围文本（VSCode/Zed 类）不评估——禁用自动切换"
+        );
+    }
+
+    #[test]
+    fn reset_nowait_sent_and_pipe_stays_aligned() {
+        // ResetNoWait 正常写出；且 daemon 对该变体不回写响应，
+        // 客户端随后发 GetSettings 仍能读到 Settings——管道状态不错位
+        //（若 daemon 误回写，本测试的 read_response 会读到 ResetNoWait 的
+        // 多余帧或 GetSettings 的帧错位，断言即失败）
+        let pipe = unique_pipe_name();
+        let listener = IpcListener::bind(&pipe).unwrap();
+        let (tx, rx) = mpsc::channel();
+        // mock daemon：每连接独立循环；ResetNoWait 不回写，GetSettings 回 Settings
+        thread::spawn(move || {
+            while let Ok(mut server) = listener.accept() {
+                let tx = tx.clone();
+                thread::spawn(move || {
+                    let mut buf = Vec::with_capacity(4096);
+                    while let Ok(req) = read_request(&mut server, &mut buf) {
+                        match req {
+                            IpcRequest::ResetNoWait => {
+                                let _ = tx.send(IpcRequest::ResetNoWait);
+                                // 刻意不回写响应（与 handle_ipc_client 分发一致）
+                            }
+                            IpcRequest::GetSettings => {
+                                let resp = IpcResponse::Settings {
+                                    scheme_id: SchemeId::Pinyin,
+                                    theme: Theme::Light,
+                                    english: false,
+                                    auto_switch: false,
+                                };
+                                if send_response_buf(&mut server, &resp, &mut buf).is_err() {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let nowait_client = IpcStream::connect(&pipe).unwrap();
+        nowait_client.set_write_nowait().unwrap();
+        let mut inner = ServiceInner::new();
+        let main = IpcStream::connect(&pipe).unwrap();
+        inner.ipc_conn = Some(IpcConnection {
+            writer: main.try_clone().unwrap(),
+            reader: main,
+            nowait_writer: Some(nowait_client),
+            resp_buf: Vec::with_capacity(4096),
+            send_buf: Vec::with_capacity(4096),
+        });
+
+        BlackHoleTextService::send_engine_reset_nowait_locked(&mut inner);
+        // 先确认 daemon 确实收到 ResetNoWait，再做管道对齐验证
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok(IpcRequest::ResetNoWait)
+        ));
+
+        let conn = inner.ipc_conn.as_mut().unwrap();
+        send_request_buf(
+            &mut conn.writer,
+            &IpcRequest::GetSettings,
+            &mut conn.send_buf,
+        )
+        .unwrap();
+        let resp = read_response(&mut conn.reader, &mut conn.resp_buf).unwrap();
+        assert!(
+            matches!(resp, IpcResponse::Settings { .. }),
+            "ResetNoWait 不回写响应，GetSettings 的响应不得错位"
         );
     }
 }

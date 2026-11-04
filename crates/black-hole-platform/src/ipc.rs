@@ -14,7 +14,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::iter::once;
 use std::mem::size_of;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 use std::thread::sleep;
@@ -36,8 +36,9 @@ use windows::Win32::Storage::FileSystem::{
     FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeServerProcessId, PIPE_NOWAIT,
+    PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    SetNamedPipeHandleState, WaitNamedPipeW,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{PCWSTR, PWSTR};
@@ -54,6 +55,13 @@ pub enum IpcRequest {
     },
     SetContext(InputContext),
     Reset,
+    /// 与 [`IpcRequest::Reset`] 语义相同，但 daemon **不回写响应**。
+    ///
+    /// 供低层鼠标钩子回调等禁止阻塞的路径使用：客户端发送后立即返回，不读
+    /// 响应。daemon 仍按序重置引擎并收起候选窗，其引擎响应由 daemon 自己消费，
+    /// 因此不会在管道里残留一帧响应与后续按键响应错位。不能与 `Reset` 混用
+    /// （`Reset` 的 daemon 响应必须由客户端读取）。
+    ResetNoWait,
     /// TSF DLL 通知 daemon 执行 UI 命令（候选窗、设置、主题、退出等）。
     UiCommand(UiCommand),
     /// TSF DLL 连接后向 daemon 查询当前设置（scheme、theme），
@@ -87,11 +95,6 @@ pub enum IpcResponse {
         scheme_id: SchemeId,
         theme: Theme,
         /// 全局中英文输入模式：true=英文，false=中文。
-        ///
-        /// 新版本 TSF 实例**不再消费**该字段（中英模式权威是聚焦实例本地的
-        /// `mode_switch`，聚焦/切换时由实例上报给 daemon）。字段保留只为
-        /// 滚动升级兼容：没有 `#[serde(default)]`，删掉会让旧版 DLL 反序列化
-        /// 失败（`read_response` 报错→丢键）。
         english: bool,
         /// 是否启用"根据光标周围文本自动切换中英模式"
         #[serde(default)]
@@ -419,6 +422,41 @@ impl IpcStream {
         Ok(Self {
             file: self.file.try_clone()?,
         })
+    }
+
+    /// 把本句柄的等待模式切换为 `PIPE_NOWAIT`：此后的 `WriteFile` 在管道
+    /// 发送缓冲写满时立即失败（`ERROR_NO_DATA`）而非阻塞。
+    ///
+    /// 仅供"只写不读"的 fire-and-forget 连接使用（钩子路径的 ResetNoWait）：
+    /// `PIPE_NOWAIT` 同样作用于读端——`ReadFile` 无数据时立即返回而不是
+    /// 阻塞，复用该句柄做常规请求-响应读写会误判为 EOF。等价于
+    /// `std::io` 层面无法直接表达的"非阻塞写"；文档提示该模式为 16 位
+    /// 兼容保留，但对字节管道仍是唯一无需重叠 I/O 的非阻塞写手段。
+    pub fn set_write_nowait(&self) -> io::Result<()> {
+        let ok = unsafe {
+            SetNamedPipeHandleState(
+                HANDLE(self.file.as_raw_handle()),
+                Some(&PIPE_NOWAIT),
+                None,
+                None,
+            )
+        };
+        if ok.is_err() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// 查询管道服务端（daemon）的进程 ID；失败返回 None。
+    ///
+    /// 供底层鼠标钩子区分落点归属：候选窗、设置窗都在 daemon 进程里，
+    /// 点击它们是选词/操作，不能按"点了输入法窗口之外"处理。
+    pub fn server_process_id(&self) -> Option<u32> {
+        let mut pid = 0u32;
+        let ok =
+            unsafe { GetNamedPipeServerProcessId(HANDLE(self.file.as_raw_handle()), &mut pid) }
+                .is_ok();
+        ok.then_some(pid)
     }
 }
 
