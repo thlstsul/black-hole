@@ -287,25 +287,36 @@ fn sample_tsf(ec: u32, ctx: &ITfContext, composition: &Option<ITfComposition>) -
 
 impl TsfSample {
     /// 合并随 KeyEvent 发送的上下文（供整句补全），省去独立 SetContext 的
-    /// 额外一轮写+解析，按键路径单请求单响应。坐标取值优先级：本次锁外采样
-    /// 的 TSF 坐标（与徽标收到的一致）→ 布局缓存 last_caret_pos
-    /// （ITfContextView::GetTextExt，可靠）→ 实时 GetGUIThreadInfo 查询
-    /// （基于 GetForegroundWindow，跨进程场景可能过期/错误，故仅兜底）。
-    /// TSF 文本存储不可用的应用（VSCode 虚拟化编辑器、纯 IMM32 如 Zed）无
-    /// surrounding，返回 None，整句补全按无上下文处理——与自动切换一致
-    /// "宁缺毋滥"，不走 UIA 屏幕阅读文本通道（污染不可靠）。
+    /// 额外一轮写+解析，按键路径单请求单响应。
+    /// 语境可信（`context_known`）时始终返回 Some：前后文读到什么带什么，
+    /// **全删后为空也发送一条前后文为 None 的 context**，覆盖 daemon/引擎侧
+    /// 保留的删除前文本（引号配对、整句补全都读它，不覆盖即残留）。
+    /// 语境未知（虚拟化编辑器读不出）返回 None，整句补全按无上下文处理——
+    /// 与自动切换一致"宁缺毋滥"，不走 UIA 屏幕阅读文本通道（污染不可靠）。
+    /// 坐标取值优先级：本次锁外采样的 TSF 坐标（与徽标收到的一致）→ 布局
+    /// 缓存 last_caret_pos（ITfContextView::GetTextExt，可靠）→ 实时
+    /// GetGUIThreadInfo 查询（基于 GetForegroundWindow，跨进程场景可能过期/
+    /// 错误，故仅兜底）；坐标完全取不到时置零——引擎只用前后文，坐标不参与
+    /// 语境判定，为覆盖残留文本不可因缺坐标而放弃发送。
     fn merged_context(&self, last_caret_pos: Option<(i32, i32, i32)>) -> Option<InputContext> {
-        let (preceding_text, following_text) = self.surrounding.as_ref()?;
+        if !self.context_known {
+            return None;
+        }
+        let (preceding_text, following_text) = self
+            .surrounding
+            .as_ref()
+            .map_or((None, None), |(p, f)| (p.clone(), f.clone()));
         let (caret_x, caret_y, caret_h) = self
             .fresh_pos
             .or(last_caret_pos)
-            .or_else(|| get_caret_position_via_gui_thread_info().ok())?;
+            .or_else(|| get_caret_position_via_gui_thread_info().ok())
+            .unwrap_or((0, 0, 0));
         Some(InputContext {
             caret_x,
             caret_y,
             caret_h,
-            preceding_text: preceding_text.clone(),
-            following_text: following_text.clone(),
+            preceding_text,
+            following_text,
         })
     }
 }
@@ -545,6 +556,22 @@ mod tests {
             context_known: false,
         };
         assert!(sample.merged_context(Some((1, 2, 3))).is_none());
+    }
+
+    #[test]
+    fn merged_context_known_but_empty_sends_cleared_context() {
+        // 全选删除后周围文本为空：语境可信时仍须发送前后文为 None 的
+        // context，覆盖 daemon/引擎侧残留的删除前文本
+        let sample = TsfSample {
+            no_composition: true,
+            fresh_pos: Some((4, 5, 6)),
+            surrounding: None,
+            context_known: true,
+        };
+        let ctx = sample.merged_context(Some((1, 2, 3))).unwrap();
+        assert_eq!((ctx.caret_x, ctx.caret_y, ctx.caret_h), (4, 5, 6));
+        assert!(ctx.preceding_text.is_none());
+        assert!(ctx.following_text.is_none());
     }
 
     #[test]
