@@ -5,8 +5,8 @@
 //! 死掉重启"为前提设计。
 
 use super::mode_indicator::{
-    BADGE_HEIGHT, BADGE_WIDTH, IndicatorState, MonitorRects, WindowMode, WindowSent,
-    render_badge_content, sync_window_commands,
+    IndicatorState, MonitorRects, WindowMode, WindowSent, render_badge_content,
+    sync_window_commands,
 };
 use super::*;
 use black_hole_shared::InputContext;
@@ -97,9 +97,7 @@ pub struct ImeUiApp {
     monitors_refreshed_at: Option<Instant>,
     /// 上一帧渲染的窗口形态：形态切换时才打日志，避免逐帧刷屏
     last_mode: Option<WindowMode>,
-    /// 幽灵看门狗帧计数（每 GHOST_CHECK_FRAME_INTERVAL 帧抽检一次）
-    ghost_check_counter: u32,
-    /// 候选窗原生句柄缓存（首次显示分支时取，供看门狗使用）
+    /// 候选窗原生句柄缓存（首次成功获取后不再查询）
     cached_hwnd: Option<usize>,
 }
 
@@ -113,58 +111,12 @@ impl ImeUiApp {
             applied_theme: None,
             monitors_refreshed_at: None,
             last_mode: None,
-            ghost_check_counter: 0,
             cached_hwnd: None,
         }
     }
 }
 
 impl ImeUiApp {
-    /// 幽灵看门狗：可见期间抽检 DWM 是否仍在合成本窗口。长时运行下
-    /// 透明绑定偶发脱钩——窗口 IsWindowVisible=true、egui 每帧正常
-    /// present，但 DWM 不合成，屏幕上看不到（命中测试穿透）。检测到
-    /// 即重绑 DWM 透明绑定，立即恢复（活体验证有效，见 dwm_heal）。
-    #[cfg(target_os = "windows")]
-    fn run_ghost_watchdog(
-        &mut self,
-        ctx: &Context,
-        frame: &Frame,
-        sent: WindowSent,
-        geometry_pending: bool,
-    ) {
-        // 可见形态的窗口中心（逻辑坐标）：候选与徽标均需覆盖——徽标可见
-        // 时长可达整个输入会话，同样面临透明绑定脱钩风险
-        let watch_center = match sent {
-            WindowSent::Candidates { x, y, w, h } => Some((x + w / 2.0, y + h / 2.0)),
-            WindowSent::Badge { x, y } => Some((x + BADGE_WIDTH / 2.0, y + BADGE_HEIGHT / 2.0)),
-            _ => None,
-        };
-        let Some((cx, cy)) = watch_center else {
-            return;
-        };
-        // 命令生效前窗口仍在旧几何处，按目标坐标探测会误判幽灵态
-        // （OuterPosition 异步应用，详见 ui() 中 geometry_pending 的说明）
-        if geometry_pending {
-            return;
-        }
-        self.ghost_check_counter = self.ghost_check_counter.wrapping_add(1);
-        if !self
-            .ghost_check_counter
-            .is_multiple_of(GHOST_CHECK_FRAME_INTERVAL)
-        {
-            return;
-        }
-        let Some(hwnd_raw) = self.ensure_hwnd(frame) else {
-            return;
-        };
-        let ppp = ctx.pixels_per_point();
-        let center = POINT {
-            x: (cx * ppp) as i32,
-            y: (cy * ppp) as i32,
-        };
-        dwm_heal::check_and_heal(HWND(hwnd_raw as *mut c_void), center);
-    }
-
     /// 缓存候选窗 HWND（首次成功获取后不再查询）
     #[cfg(target_os = "windows")]
     fn ensure_hwnd(&mut self, frame: &Frame) -> Option<usize> {
@@ -274,11 +226,6 @@ impl App for ImeUiApp {
             (mode, sent, cmds)
         };
 
-        // 本帧下发了位置/尺寸/显隐命令时，窗口实际几何尚未随命令生效
-        // （OuterPosition 由 winit 在本帧结束后异步应用）：此时用目标坐标
-        // 做 WindowFromPoint 探测命中的是窗口旧位置（多为停放处或其它进程
-        // 窗口），会误判 DWM 幽灵态，故跳过本帧抽检
-        let geometry_pending = !pending_cmds.is_empty();
         for cmd in pending_cmds {
             // 显示命令会让 winit 按自身标志重写 GWL_EXSTYLE（丢掉
             // WS_EX_NOACTIVATE）：立即排一帧补回样式，避免点击候选窗的
@@ -296,23 +243,12 @@ impl App for ImeUiApp {
             self.last_mode = Some(mode);
         }
 
-        // 幽灵看门狗：可见期间抽检 DWM 是否仍在合成本窗口，检测到脱钩即
-        // 重绑透明绑定立即恢复（详见 run_ghost_watchdog）。须在 state 加锁
-        // 前调用（&mut self 与锁 guard 的借用互斥；Hidden 形态下其内部
-        // watch_center 为 None，直接返回）
-        #[cfg(target_os = "windows")]
-        self.run_ghost_watchdog(&ctx, frame, new_sent, geometry_pending);
-
         let state = self.state.lock().unwrap();
 
         // 隐藏态：无内容可画，结束本帧（停放/隐藏命令已由形态同步下发）
         if mode == WindowMode::Hidden {
             return;
         }
-
-        // 可见形态下 1Hz 心跳重绘：命令去重后空闲期不再产生帧，看门狗
-        // 只在输入驱动的帧内运行会漏检幽灵态
-        ctx.request_repaint_after(Duration::from_secs(1));
 
         if mode == WindowMode::Badge {
             render_badge_content(&state.indicator, state.theme, ui);
@@ -583,10 +519,6 @@ fn run_candidate_window_inner(
     running: Arc<AtomicBool>,
 ) {
     info!("run_candidate_window: starting");
-
-    // 新窗口实例从干净计数开始：上一实例残留的命中数不得参与本轮判定
-    #[cfg(target_os = "windows")]
-    dwm_heal::reset_ghost_hits();
 
     let (theme, cw, commit_sentence) = {
         let s = settings.lock().unwrap();
