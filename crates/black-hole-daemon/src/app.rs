@@ -736,11 +736,9 @@ impl App {
             } => {
                 // 聚焦显示徽标：显隐与字样随 Show 命令自带（english 字段），
                 // 转发时不得以共享状态改写（权威 = 聚焦实例本地 mode_switch）；
-                // 同时把声明的模式回写共享状态，使 GetSettings 消费方读到
+                // 把声明的模式回写共享状态，使 GetSettings 消费方读到
                 // 聚焦实例的真实模式（聚焦上报即刷新，无陈旧窗口期）
-                if let Some(english) = english {
-                    current_settings.lock().unwrap().english = english;
-                }
+                current_settings.lock().unwrap().english = english;
                 let _ = ui_render_tx.send(UiCommand::ShowModeIndicator {
                     context,
                     invalidate_caret,

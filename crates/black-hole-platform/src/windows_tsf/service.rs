@@ -1086,7 +1086,7 @@ impl BlackHoleTextService_Impl {
             self.send_ui_command(UiCommand::ShowModeIndicator {
                 context,
                 invalidate_caret: false,
-                english: Some(english),
+                english,
             });
         }
         Ok(BOOL(0))
@@ -1466,7 +1466,7 @@ impl ITfThreadMgrEventSink_Impl for BlackHoleTextService_Impl {
                 self.send_ui_command(UiCommand::ShowModeIndicator {
                     context,
                     invalidate_caret: true,
-                    english: Some(local_english),
+                    english: local_english,
                 });
 
                 // WebView2/Chromium 系应用无系统 caret，上面取不到位置；而

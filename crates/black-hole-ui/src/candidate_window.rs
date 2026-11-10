@@ -1108,14 +1108,12 @@ fn apply_show_candidates(
 
 /// 应用 ShowModeIndicator：更新光标位置与字样并显示徽标。
 /// 字样随 Show 命令自带（english 字段）：Show 的重绘必然呈现命令声明的
-/// 模式，不依赖先行的 SetInputMode 命令到达顺序。None = 旧版发送方
-/// （TSF DLL 滚动升级窗口，不含该字段）：维持现有字样，由旧版仍会发送的
-/// SetInputMode 驱动字样，Show 仅负责显隐。
+/// 模式，不依赖先行的 SetInputMode 命令到达顺序。
 fn apply_show_mode_indicator(
     s: &mut AppState,
     context: Option<InputContext>,
     invalidate_caret: bool,
-    english: Option<bool>,
+    english: bool,
 ) {
     match context {
         Some(ctx) => {
@@ -1138,9 +1136,7 @@ fn apply_show_mode_indicator(
             }
         }
     }
-    if let Some(english) = english {
-        s.indicator.english = english;
-    }
+    s.indicator.english = english;
     s.indicator.visible = true;
 }
 
@@ -1295,7 +1291,7 @@ mod tests {
         UiCommand::ShowModeIndicator {
             context: Some(ctx_at(x, y)),
             invalidate_caret: true,
-            english: Some(false),
+            english: false,
         }
     }
 
@@ -1375,7 +1371,7 @@ mod tests {
             UiCommand::ShowModeIndicator {
                 context: None,
                 invalidate_caret: true,
-                english: Some(false),
+                english: false,
             },
         );
         apply_ui_command(&mut s, UiCommand::SetInputMode(true));
@@ -1393,7 +1389,7 @@ mod tests {
             UiCommand::ShowModeIndicator {
                 context: Some(ctx_at(100, 200)),
                 invalidate_caret: true,
-                english: Some(true),
+                english: true,
             },
         );
         assert!(
@@ -1408,35 +1404,12 @@ mod tests {
             UiCommand::ShowModeIndicator {
                 context: Some(ctx_at(100, 200)),
                 invalidate_caret: false,
-                english: Some(false),
+                english: false,
             },
         );
         assert!(
             !s.indicator.english,
             "line {}: Show 的 english 字段必须直接设置徽标字样",
-            line!()
-        );
-        assert_indicator(&s, true, true, line!());
-    }
-
-    #[test]
-    fn show_without_english_keeps_existing_label() {
-        // None = 旧版发送方（TSF DLL 滚动升级窗口，不含 english 字段）：
-        // Show 仅负责显隐，字样维持现状（由旧版仍会发送的 SetInputMode
-        // 驱动），不得回落为中文
-        let mut s = AppState::default();
-        apply_ui_command(&mut s, UiCommand::SetInputMode(true));
-        apply_ui_command(
-            &mut s,
-            UiCommand::ShowModeIndicator {
-                context: Some(ctx_at(100, 200)),
-                invalidate_caret: true,
-                english: None,
-            },
-        );
-        assert!(
-            s.indicator.english,
-            "line {}: None 的 Show 不得改写字样",
             line!()
         );
         assert_indicator(&s, true, true, line!());
@@ -1487,7 +1460,7 @@ mod tests {
                 context: Some(ctx_at(100, 200)),
                 // 模式切换后的重显走生产路径的 false（同一焦点会话沿用已记录位置）
                 invalidate_caret: false,
-                english: Some(false),
+                english: false,
             },
         );
         assert_indicator(&s, true, true, line!());
@@ -1590,7 +1563,7 @@ mod tests {
             UiCommand::ShowModeIndicator {
                 context: None,
                 invalidate_caret: true,
-                english: Some(false),
+                english: false,
             },
         );
 
@@ -1624,7 +1597,7 @@ mod tests {
             UiCommand::ShowModeIndicator {
                 context: None,
                 invalidate_caret: false,
-                english: Some(false),
+                english: false,
             },
         );
         assert_indicator(&s, true, true, line!());
@@ -1652,7 +1625,7 @@ mod tests {
             UiCommand::ShowModeIndicator {
                 context: None,
                 invalidate_caret: true,
-                english: Some(false),
+                english: false,
             },
         );
         assert_indicator(&s, false, false, line!());
