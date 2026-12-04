@@ -505,7 +505,7 @@ impl<'a> GraphDecoder<'a> {
     /// 返回拼接后的 (逐音节文本段, 逐音节编码列表, 分数) 列表（top-k 组合）。
     /// 文本段与编码一一对应，供混合结果的词级学习使用；文本 = 段拼接。
     ///
-    /// 如果某个音节无单字候选，保留原拼音字母作为占位并施加惩罚，编码为空串。
+    /// 如果某个音节无单字候选，该回退路径直接返回空。
     fn fallback_for_range(
         &self,
         graph: &SyllableGraph,
@@ -528,28 +528,24 @@ impl<'a> GraphDecoder<'a> {
             }
 
             let candidates = self.dict.lookup(syllable);
-            let mut new_results = Vec::new();
-
             if candidates.is_empty() {
-                // 无单字匹配，用拼音占位并固定扣 5 分，使其排在真实候选之后；
-                // 编码留空（学习侧跳过）
-                for (segments, codes, score) in results {
-                    let mut s = segments;
-                    s.push(syllable.clone());
-                    let mut c = codes;
-                    c.push(String::new());
-                    new_results.push((s, c, score - 5.0));
-                }
-            } else {
-                for (segments, codes, score) in results {
-                    for cand in &candidates {
-                        let mut s = segments.clone();
-                        s.push(cand.text.clone());
-                        let mut c = codes.clone();
-                        c.push(syllable.clone());
-                        let sc = score + (cand.score as f64 + 1.0).ln();
-                        new_results.push((s, c, sc));
-                    }
+                // 音节无任何中文单字（如双拼键序偶然转出的 pong）：占位只会把
+                // 转换拼音原样带进候选（「的pong」），该回退路径直接终止
+                debug!(
+                    "fallback_for_range: syllable {} has no dict entry, dropping path",
+                    syllable
+                );
+                return Vec::new();
+            }
+            let mut new_results = Vec::new();
+            for (segments, codes, score) in results {
+                for cand in &candidates {
+                    let mut s = segments.clone();
+                    s.push(cand.text.clone());
+                    let mut c = codes.clone();
+                    c.push(syllable.clone());
+                    let sc = score + (cand.score as f64 + 1.0).ln();
+                    new_results.push((s, c, sc));
                 }
             }
 
@@ -762,15 +758,11 @@ mod tests {
         ]);
 
         let results = decoder.decode(&graph);
+        // 无字音节（ren 无任何词条）不再以拼音占位拼入：部分解码结果
+        // "中国"（is_partial）保留，但不得出现 "中国ren" 占位候选
         assert!(
-            !results.is_empty(),
-            "部分覆盖且单字也无匹配时应返回拼音占位候选"
-        );
-
-        // 应该包含 "中国ren"（拼音占位）
-        assert!(
-            results.iter().any(|r| r.text == "中国ren"),
-            "应能拼接出 '中国ren'，实际结果: {:?}",
+            results.iter().all(|r| !r.text.contains("ren")),
+            "无字音节不应产出拼音占位候选，实际结果: {:?}",
             results
         );
     }

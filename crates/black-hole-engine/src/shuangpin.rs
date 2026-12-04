@@ -17,6 +17,8 @@ pub struct ShuangpinCodec {
     syllables: Vec<String>,
     pending: String,
     full_input: String,
+    /// 大写字母起的英文段（混拼）：出现后所有字母都不再参与双拼对解析
+    raw_tail: String,
 }
 
 impl Default for ShuangpinCodec {
@@ -31,6 +33,7 @@ impl ShuangpinCodec {
             syllables: Vec::new(),
             pending: String::new(),
             full_input: String::new(),
+            raw_tail: String::new(),
         }
     }
 
@@ -38,7 +41,7 @@ impl ShuangpinCodec {
         &self.syllables
     }
 
-    /// 返回转换后的全拼编码（已解析音节 + pending 声母前缀）
+    /// 返回转换后的全拼编码（已解析音节 + pending 声母前缀 + 英文段原样）
     pub fn full_code(&self) -> String {
         let mut result =
             String::with_capacity(self.syllables.iter().map(String::len).sum::<usize>() + 3);
@@ -52,6 +55,7 @@ impl ShuangpinCodec {
                 result.push(ch);
             }
         }
+        result.push_str(&self.raw_tail);
         result
     }
 
@@ -88,13 +92,17 @@ impl ShuangpinCodec {
     ///
     /// 双拼每音节恒占 2 键，所以删掉一个音节后，残余尾串的起点可直接由
     /// `音节数 × 2` 推出，无需回溯解析历史。
+    ///
+    /// 英文段（raw_tail）优先弹出；其空时偏移公式才恢复有效。
     pub fn pop(&mut self) -> bool {
         if self.full_input.is_empty() {
             return false;
         }
         self.full_input.pop();
 
-        if !self.pending.is_empty() {
+        if !self.raw_tail.is_empty() {
+            self.raw_tail.pop();
+        } else if !self.pending.is_empty() {
             self.pending.pop();
         } else if !self.syllables.is_empty() {
             self.syllables.pop();
@@ -110,12 +118,19 @@ impl ShuangpinCodec {
 }
 
 impl Codec for ShuangpinCodec {
+    /// 大写字母是英文段硬边界：其后所有字母原样进 raw_tail，不再参与双拼解析
     fn push(&mut self, ch: char) -> CodecState {
         if !self.is_valid_key(ch) {
             return CodecState::Rejected;
         }
-        let ch = ch.to_ascii_lowercase();
         self.full_input.push(ch);
+
+        if !self.raw_tail.is_empty() || ch.is_ascii_uppercase() {
+            self.raw_tail.push(ch);
+            return CodecState::Accepted;
+        }
+
+        let ch = ch.to_ascii_lowercase();
 
         // 增量解析：若 pending 中恰有1个字符，尝试与新字符组成双拼对
         if self.pending.len() == 1 {
@@ -148,6 +163,7 @@ impl Codec for ShuangpinCodec {
         self.syllables.clear();
         self.pending.clear();
         self.full_input.clear();
+        self.raw_tail.clear();
     }
 }
 
@@ -308,6 +324,28 @@ mod tests {
         }
         assert_eq!(codec.syllables(), &["zhong", "guo"]);
         assert_eq!(codec.full_code(), "zhongguo");
+    }
+
+    #[test]
+    fn test_uppercase_starts_english_tail() {
+        // 大写起英文段：其后所有字母不再参与双拼对解析，原样保留
+        let mut codec = ShuangpinCodec::new();
+        for ch in "vsGit".chars() {
+            codec.push(ch);
+        }
+        assert_eq!(codec.syllables(), &["zhong"]);
+        assert_eq!(codec.full_code(), "zhongGit");
+
+        // Backspace 先弹英文段，再恢复双拼偏移逻辑；
+        // 弹回半个音节时 pending='v' 经小鹤声母映射展开为 "zh"
+        assert!(codec.pop());
+        assert_eq!(codec.full_code(), "zhongGi");
+        assert!(codec.pop());
+        assert_eq!(codec.full_code(), "zhongG");
+        assert!(codec.pop());
+        assert_eq!(codec.full_code(), "zhong");
+        assert!(codec.pop());
+        assert_eq!(codec.full_code(), "zh");
     }
 
     #[test]

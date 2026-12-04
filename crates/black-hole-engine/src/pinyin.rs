@@ -177,11 +177,14 @@ impl PinyinCodec {
 
 impl Codec for PinyinCodec {
     /// 接收字母键并整串重建切分；非字母返回 `Rejected`，由调用方交还系统处理
+    ///
+    /// 大写字母原样入编码串：混拼语义下大写是「英文段硬边界」，音节切分天然
+    /// 不含大写，自动落到 raw_input 尾部（其后的字母同属英文段）。
     fn push(&mut self, ch: char) -> CodecState {
         if !ch.is_ascii_alphabetic() {
             return CodecState::Rejected;
         }
-        self.full_input.push(ch.to_ascii_lowercase());
+        self.full_input.push(ch);
         self.rebuild();
         CodecState::Accepted
     }
@@ -438,5 +441,38 @@ mod tests {
         // 完整输入时，应该能切分出音节
         let syllables = codec.syllables();
         assert!(syllables.contains(&"zhong".to_string()));
+    }
+
+    #[test]
+    fn test_uppercase_preserved_as_english_boundary() {
+        // 大写字母原样入编码串，不折损为小写；其后的字母同属英文段
+        let mut codec = PinyinCodec::new();
+        for ch in "nihaoGit".chars() {
+            codec.push(ch);
+        }
+        assert_eq!(codec.code(), "nihaoGit");
+        assert_eq!(codec.full_code(), "nihaoGit");
+        // 拼音切分不包含大写段
+        assert!(
+            codec
+                .syllables()
+                .iter()
+                .all(|s| !s.chars().any(|c| c.is_uppercase()))
+        );
+
+        // Backspace 逐字弹出，大小写原样保留
+        assert!(codec.pop());
+        assert_eq!(codec.code(), "nihaoGi");
+        assert!(codec.pop());
+        assert_eq!(codec.code(), "nihaoG");
+    }
+
+    #[test]
+    fn test_uppercase_rejected_state_unchanged() {
+        // 非字母仍拒绝，大写字母接受
+        let mut codec = PinyinCodec::new();
+        assert_eq!(codec.push('1'), CodecState::Rejected);
+        assert_eq!(codec.push('G'), CodecState::Accepted);
+        assert_eq!(codec.code(), "G");
     }
 }
