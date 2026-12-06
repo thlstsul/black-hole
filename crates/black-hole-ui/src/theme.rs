@@ -144,7 +144,7 @@ pub fn visuals(p: Palette) -> Visuals {
     v.extreme_bg_color = p.base_100;
     v.text_edit_bg_color = Some(p.base_100);
     v.faint_bg_color = p.base_200;
-    v.code_bg_color = p.base_200;
+    v.code.bg_color = p.base_200;
     v.hyperlink_color = p.primary;
     v.error_fg_color = p.error_text;
     v.weak_text_color = Some(p.base_content_weak);

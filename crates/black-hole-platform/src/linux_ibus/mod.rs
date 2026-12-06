@@ -14,8 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use tracing::info;
-use zbus::zvariant::{Array, Dict, OwnedValue, Structure, StructureBuilder, Type, Value};
-use zbus::{Connection, Error, interface};
+use zbus::{Array, Connection, Dict, Error, OwnedVariant, Structure, Type, Variant, interface};
 
 use super::{PlatformError, PlatformIme};
 use crate::auto_start;
@@ -137,7 +136,7 @@ impl IbusEngine {
         if english {
             let code = locked(&self.last_code).take();
             if let Some(code) = code.filter(|c| !c.is_empty()) {
-                let variant = Value::from((code.as_str(), Vec::<(u32, u32, u32, u32)>::new()));
+                let variant = Variant::from((code.as_str(), Vec::<(u32, u32, u32, u32)>::new()));
                 self.emit_engine_signal("CommitText", &variant).await;
             }
         } else {
@@ -224,6 +223,84 @@ impl IbusEngine {
         let ctx = locked(&self.context);
         suggest_input_mode(ctx.preceding_text.as_deref(), ctx.following_text.as_deref())
     }
+
+    /// Ctrl 键：按下标记候选，松开切换中英文模式；不消费按键本身。
+    async fn handle_ctrl_key(&self, state: u32) {
+        const RELEASE_MASK: u32 = 1 << 30;
+
+        let toggled = {
+            let mut mode = locked(&self.mode_switch);
+            if state & RELEASE_MASK != 0 {
+                mode.ctrl_released()
+            } else {
+                mode.ctrl_pressed();
+                None
+            }
+        };
+        if let Some(english) = toggled {
+            info!(
+                "Input mode toggled: {}",
+                if english { "英文" } else { "中文" }
+            );
+            // 用户手动切换：以即时采样的当前语境建议为锁定基线，
+            // 同语境的自动建议不再撤销本次选择
+            let suggestion = self.current_context_suggestion();
+            locked(&self.auto_mode).lock_manual(suggestion);
+            self.apply_mode_change(english, UiCommand::SetInputMode(english))
+                .await;
+        }
+    }
+
+    /// 将引擎返回的处理结果应用到 IBus 侧（上屏/候选/取消）。
+    /// 返回 true 表示按键被消费，false 表示转发给应用。
+    async fn apply_engine_result(&self, result: SchemeResult) -> bool {
+        match result {
+            SchemeResult::Committed {
+                text,
+                temporary_english,
+            } => {
+                // 已上屏，清空记录的编码，避免切换模式时重复上屏
+                *locked(&self.last_code) = None;
+                // 临时英文/原样上屏英文编码结束上屏后，抑制紧随其后的一次中→英
+                // 自动切换：上屏文本立即使语境变为英文，若无抑制，用户敲下的
+                // 下一个字母会在合成开始前被中→英自动切换拉进英文模式直输
+                // （与 Windows 侧一致）。用单次抑制而非持久锁定——持久锁定在
+                // 英文语境（如 IDE）持续存在时会吞掉后续所有自动切换。
+                if temporary_english && locked(&self.current_settings).auto_switch {
+                    locked(&self.auto_mode).suppress_next_zh_to_en();
+                }
+                let variant = Variant::from((text.as_str(), Vec::<(u32, u32, u32, u32)>::new()));
+                self.emit_engine_signal("CommitText", &variant).await;
+                true
+            }
+            SchemeResult::Composing {
+                code,
+                candidates,
+                selected_index,
+                expanded,
+            } => {
+                // 记录当前编码，供切换英文模式时上屏保留
+                *locked(&self.last_code) = Some(code.clone());
+                let ui_tx = locked(&self.ui_tx);
+                let ctx = locked(&self.context).clone();
+                let _ = ui_tx.send(UiCommand::ShowCandidates {
+                    code,
+                    candidates,
+                    selected_index,
+                    expanded,
+                    context: ctx,
+                });
+                true
+            }
+            SchemeResult::Cancelled => {
+                // 取消输入（Esc / cancel 绑定）：消费按键，避免 IBus 把 Esc
+                // 转发给宿主应用。daemon 处理 Cancelled 时已发 HideCandidates。
+                *locked(&self.last_code) = None;
+                true
+            }
+            SchemeResult::Ignored => false,
+        }
+    }
 }
 
 #[interface(name = "org.freedesktop.IBus.Engine")]
@@ -288,84 +365,6 @@ impl IbusEngine {
         self.apply_engine_result(result).await
     }
 
-    /// Ctrl 键：按下标记候选，松开切换中英文模式；不消费按键本身。
-    async fn handle_ctrl_key(&self, state: u32) {
-        const RELEASE_MASK: u32 = 1 << 30;
-
-        let toggled = {
-            let mut mode = locked(&self.mode_switch);
-            if state & RELEASE_MASK != 0 {
-                mode.ctrl_released()
-            } else {
-                mode.ctrl_pressed();
-                None
-            }
-        };
-        if let Some(english) = toggled {
-            info!(
-                "Input mode toggled: {}",
-                if english { "英文" } else { "中文" }
-            );
-            // 用户手动切换：以即时采样的当前语境建议为锁定基线，
-            // 同语境的自动建议不再撤销本次选择
-            let suggestion = self.current_context_suggestion();
-            locked(&self.auto_mode).lock_manual(suggestion);
-            self.apply_mode_change(english, UiCommand::SetInputMode(english))
-                .await;
-        }
-    }
-
-    /// 将引擎返回的处理结果应用到 IBus 侧（上屏/候选/取消）。
-    /// 返回 true 表示按键被消费，false 表示转发给应用。
-    async fn apply_engine_result(&self, result: SchemeResult) -> bool {
-        match result {
-            SchemeResult::Committed {
-                text,
-                temporary_english,
-            } => {
-                // 已上屏，清空记录的编码，避免切换模式时重复上屏
-                *locked(&self.last_code) = None;
-                // 临时英文/原样上屏英文编码结束上屏后，抑制紧随其后的一次中→英
-                // 自动切换：上屏文本立即使语境变为英文，若无抑制，用户敲下的
-                // 下一个字母会在合成开始前被中→英自动切换拉进英文模式直输
-                // （与 Windows 侧一致）。用单次抑制而非持久锁定——持久锁定在
-                // 英文语境（如 IDE）持续存在时会吞掉后续所有自动切换。
-                if temporary_english && locked(&self.current_settings).auto_switch {
-                    locked(&self.auto_mode).suppress_next_zh_to_en();
-                }
-                let variant = Value::from((text.as_str(), Vec::<(u32, u32, u32, u32)>::new()));
-                self.emit_engine_signal("CommitText", &variant).await;
-                true
-            }
-            SchemeResult::Composing {
-                code,
-                candidates,
-                selected_index,
-                expanded,
-            } => {
-                // 记录当前编码，供切换英文模式时上屏保留
-                *locked(&self.last_code) = Some(code.clone());
-                let ui_tx = locked(&self.ui_tx);
-                let ctx = locked(&self.context).clone();
-                let _ = ui_tx.send(UiCommand::ShowCandidates {
-                    code,
-                    candidates,
-                    selected_index,
-                    expanded,
-                    context: ctx,
-                });
-                true
-            }
-            SchemeResult::Cancelled => {
-                // 取消输入（Esc / cancel 绑定）：消费按键，避免 IBus 把 Esc
-                // 转发给宿主应用。daemon 处理 Cancelled 时已发 HideCandidates。
-                *locked(&self.last_code) = None;
-                true
-            }
-            SchemeResult::Ignored => false,
-        }
-    }
-
     /// 更新光标位置
     async fn set_cursor_location(&self, x: i32, y: i32, _w: i32, h: i32) {
         // 首次上报（本焦点会话）与坐标变化均视为位置更新；其余为应用重复
@@ -397,7 +396,7 @@ impl IbusEngine {
     /// `cursor_pos` 为光标在文本中的字符索引。按光标位置切出前文/后文，
     /// 合并光标坐标后通过 SetContext 同步给 daemon（供整句补全提供上下文）。
     /// 解析失败或文本为空时静默跳过，不影响输入管线。
-    async fn set_surrounding_text(&self, text: OwnedValue, cursor_pos: u32, _anchor_pos: u32) {
+    async fn set_surrounding_text(&self, text: OwnedVariant, cursor_pos: u32, _anchor_pos: u32) {
         const MAX_PRECEDING_CHARS: usize = 32;
         const MAX_FOLLOWING_CHARS: usize = 16;
 
@@ -407,7 +406,7 @@ impl IbusEngine {
             return;
         };
         let fields = structure.fields();
-        let Some(Value::Str(text_str)) = fields.get(2) else {
+        let Some(Variant::Str(text_str)) = fields.get(2) else {
             return;
         };
         if text_str.is_empty() {
@@ -694,30 +693,30 @@ const THEME_SYSTEM_PROP_KEY: &str = "ThemeSystem";
 const AUTO_START_PROP_KEY: &str = "AutoStart";
 
 /// 空 attachments（a{sv}）
-fn empty_attachments() -> Value<'static> {
-    Value::Dict(Dict::new(<&str>::SIGNATURE, <Value>::SIGNATURE))
+fn empty_attachments() -> Variant<'static> {
+    Variant::Dict(Dict::new(<&str>::SIGNATURE, <Variant>::SIGNATURE))
 }
 
 /// 序列化空的 IBusAttrList / IBusPropList：(s 类型名, a{sv}, av)
-fn empty_named_container(class_name: &'static str) -> Value<'static> {
-    Value::Structure(
-        StructureBuilder::new()
+fn empty_named_container(class_name: &'static str) -> Variant<'static> {
+    Variant::Structure(
+        Structure::builder()
             .add_field(class_name)
             .append_field(empty_attachments())
-            .append_field(Value::Array(Array::new(<Value>::SIGNATURE)))
+            .append_field(Variant::Array(Array::new(<Variant>::SIGNATURE)))
             .build()
             .expect("non-empty structure"),
     )
 }
 
 /// 序列化 IBusText：(s "IBusText", a{sv}, s text, v IBusAttrList)
-fn ibus_text(text: &'static str) -> Value<'static> {
-    Value::Structure(
-        StructureBuilder::new()
+fn ibus_text(text: &'static str) -> Variant<'static> {
+    Variant::Structure(
+        Structure::builder()
             .add_field("IBusText")
             .append_field(empty_attachments())
             .add_field(text)
-            .append_field(Value::Value(Box::new(empty_named_container(
+            .append_field(Variant::Variant(Box::new(empty_named_container(
                 "IBusAttrList",
             ))))
             .build()
@@ -737,39 +736,39 @@ fn ibus_property(
     label: &'static str,
     tooltip: &'static str,
     state: u32,
-    sub_props: Vec<Value<'static>>,
-) -> Value<'static> {
-    let mut subs = Array::new(<Value>::SIGNATURE);
+    sub_props: Vec<Variant<'static>>,
+) -> Variant<'static> {
+    let mut subs = Array::new(<Variant>::SIGNATURE);
     for prop in sub_props {
         subs.append(prop).expect("element signature matches");
     }
-    let sub_list = StructureBuilder::new()
+    let sub_list = Structure::builder()
         .add_field("IBusPropList")
         .append_field(empty_attachments())
-        .append_field(Value::Array(subs))
+        .append_field(Variant::Array(subs))
         .build()
         .expect("non-empty structure");
-    let prop = StructureBuilder::new()
+    let prop = Structure::builder()
         .add_field("IBusProperty")
         .append_field(empty_attachments())
         .add_field(key)
         .add_field(prop_type)
-        .append_field(Value::Value(Box::new(ibus_text(label))))
+        .append_field(Variant::Variant(Box::new(ibus_text(label))))
         .add_field("")
-        .append_field(Value::Value(Box::new(ibus_text(tooltip))))
+        .append_field(Variant::Variant(Box::new(ibus_text(tooltip))))
         .add_field(true)
         .add_field(true)
         .add_field(state)
-        .append_field(Value::Value(Box::new(Value::Structure(sub_list))))
-        .append_field(Value::Value(Box::new(ibus_text(label))))
+        .append_field(Variant::Variant(Box::new(Variant::Structure(sub_list))))
+        .append_field(Variant::Variant(Box::new(ibus_text(label))))
         .build()
         .expect("non-empty structure");
-    Value::Value(Box::new(Value::Structure(prop)))
+    Variant::Variant(Box::new(Variant::Structure(prop)))
 }
 
 /// 序列化 InputMode 属性（中英文模式开关）。
 /// 约定：中文=CHECKED（label "中"），英文=UNCHECKED（label "英"）。
-fn input_mode_property(english: bool) -> Value<'static> {
+fn input_mode_property(english: bool) -> Variant<'static> {
     let (label, tooltip, state) = if english {
         ("英", "英文输入模式", PROP_STATE_UNCHECKED)
     } else {
@@ -801,7 +800,7 @@ impl IbusEngine {
     /// 方案/主题子菜单（RADIO 反映当前选择）+ 开机自启开关，语义对齐 Windows
     /// 语言栏右键菜单。退出入口不在此暴露：引擎是系统 IBus 服务，不应由面板
     /// 杀掉，退出统一留给 daemon 设置 UI。
-    fn panel_prop_list(&self, english: bool, overrides: PanelOverrides) -> Value<'static> {
+    fn panel_prop_list(&self, english: bool, overrides: PanelOverrides) -> Variant<'static> {
         // 自启勾选态默认读文件系统（XDG autostart 文件存在性）：文件 I/O
         // 不进 current_settings 锁——该锁与按键热路径（逐键评估自动切换）
         // 及 daemon IPC 共享，持锁跨 I/O 会放大卡顿
@@ -903,17 +902,17 @@ impl IbusEngine {
             ),
         ];
 
-        let mut array = Array::new(<Value>::SIGNATURE);
+        let mut array = Array::new(<Variant>::SIGNATURE);
         for prop in props {
             array.append(prop).expect("element signature matches");
         }
-        let list = StructureBuilder::new()
+        let list = Structure::builder()
             .add_field("IBusPropList")
             .append_field(empty_attachments())
-            .append_field(Value::Array(array))
+            .append_field(Variant::Array(array))
             .build()
             .expect("non-empty structure");
-        Value::Value(Box::new(Value::Structure(list)))
+        Variant::Variant(Box::new(Variant::Structure(list)))
     }
 }
 

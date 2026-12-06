@@ -25,7 +25,6 @@ use tracing::debug;
 /// 导航状态（选中索引 / 候选窗展开）。与具体编解码方案无关，
 /// 随方案构造创建、整轮 reset 时复位。
 pub(super) struct ComposeState {
-    pub(super) english_buffer: Option<String>,
     /// 中文引号配对状态（' 与 " 交替输出左右引号）
     pub(super) quote_pair: QuotePair,
     /// LLM 整句补全结果（异步到达，Tab 提交时校验后拼入上屏文本）
@@ -39,7 +38,6 @@ pub(super) struct ComposeState {
 impl ComposeState {
     pub(super) fn new() -> Self {
         Self {
-            english_buffer: None,
             quote_pair: QuotePair::new(),
             completion: None,
             selected_index: 0,
@@ -49,7 +47,6 @@ impl ComposeState {
 
     /// 整轮复位（对应各方案的 InputScheme::reset）
     pub(super) fn reset(&mut self) {
-        self.english_buffer = None;
         self.quote_pair.reset();
         self.completion = None;
         self.expanded = false;
@@ -58,68 +55,17 @@ impl ComposeState {
 }
 
 /// 临时英文模式下的按键处理（两套方案逻辑完全一致）。
-/// 返回 `Some(result)` 表示已处理，`None` 表示未进入临时英文模式。
-pub(super) fn handle_temporary_english_key(
-    english_buffer: &mut Option<String>,
-    key: &KeyEvent,
-) -> Option<SchemeResult> {
-    let buffer = english_buffer.as_mut()?;
-    Some(match key.key.as_str() {
-        "Backspace" => {
-            buffer.pop();
-            if buffer.is_empty() {
-                *english_buffer = None;
-                SchemeResult::Committed {
-                    text: String::new(),
-                    temporary_english: false,
-                }
-            } else {
-                SchemeResult::Composing {
-                    code: buffer.clone(),
-                    candidates: vec![],
-                    selected_index: 0,
-                    expanded: false,
-                }
-            }
-        }
-        "Escape" => {
-            *english_buffer = None;
-            SchemeResult::Cancelled
-        }
-        "Space" => {
-            let text = format!("{} ", buffer);
-            *english_buffer = None;
-            SchemeResult::Committed {
-                text,
-                temporary_english: true,
-            }
-        }
-        "Enter" => {
-            let text = buffer.clone();
-            *english_buffer = None;
-            SchemeResult::Committed {
-                text,
-                temporary_english: true,
-            }
-        }
-        _ => {
-            let Some(ch) = key
-                .key
-                .chars()
-                .next()
-                .filter(|&c| key.key.len() == 1 && c.is_ascii_alphabetic())
-            else {
-                return Some(SchemeResult::Ignored);
-            };
-            buffer.push(ch);
-            SchemeResult::Composing {
-                code: buffer.clone(),
-                candidates: vec![],
-                selected_index: 0,
-                expanded: false,
-            }
-        }
-    })
+/// 混拼意图下把英文/混输候选提升到候选列表最前：用户敲了大写段就是要
+/// 混拼结果，不应被整句/用户词/前缀候选压到翻页之外。稳定排序保持
+/// 各自层内原有的分数顺序。
+pub(super) fn promote_mixed_english(candidates: &mut [Candidate]) {
+    if !candidates
+        .iter()
+        .any(|c| matches!(c.comment.as_deref(), Some("英文") | Some("混输")))
+    {
+        return;
+    }
+    candidates.sort_by_key(|c| !matches!(c.comment.as_deref(), Some("英文") | Some("混输")));
 }
 
 /// 将按键转换为中文标点（引号配对 + 标点映射）。
@@ -453,10 +399,6 @@ pub(super) trait SchemeKeyCore {
     // 默认实现：纯状态访问，经 compose()/codec_mut() 完成
     // ------------------------------------------------------------------
 
-    fn temp_english_buffer(&mut self) -> &mut Option<String> {
-        &mut self.compose_mut().english_buffer
-    }
-
     fn quote_pair(&mut self) -> &mut QuotePair {
         &mut self.compose_mut().quote_pair
     }
@@ -514,11 +456,6 @@ pub(super) fn dispatch_key(
     debug!("handle_key start: key='{}'", key.key);
     if key.state != KeyState::Press {
         return SchemeResult::Ignored;
-    }
-
-    // 临时英文模式优先处理
-    if let Some(result) = handle_temporary_english_key(core.temp_english_buffer(), key) {
-        return result;
     }
 
     let result = match key.key.as_str() {
@@ -612,6 +549,283 @@ fn handle_enter_key(core: &mut dyn SchemeKeyCore) -> SchemeResult {
     }
 }
 
+/// 中英混拼候选层：把英文/混输词库的命中并入候选集。
+///
+/// 含大写 → 大写路径（整段英文前缀 + 词典多段拆分 + 拼音部分解码）；
+/// 全小写 → 整串拆分（三段交叉组合，`uiyspython` → 使用+python）+
+/// 整串混输软匹配（`xguang` → X光）。
+///
+/// `raw_code` 是用户实际敲的键序（双拼必须传原始键而非转换后的全拼，
+/// 否则英文查询永远失配）；`words_of` 把可完整解码的拼音键段转为词候选。
+pub(super) fn english_layer(
+    dict: &crate::EnglishDict,
+    raw_code: &str,
+    pinyin_covers_all: bool,
+    prefix_texts: &[String],
+    words_of: &dyn Fn(&str) -> Vec<String>,
+    acc: &mut CandidateSet<'_>,
+) {
+    if raw_code.is_empty() {
+        return;
+    }
+    let has_upper = raw_code.chars().any(|c| c.is_ascii_uppercase());
+
+    if has_upper {
+        push_uppercase_candidates(dict, raw_code, prefix_texts, words_of, acc);
+        return;
+    }
+
+    if pinyin_covers_all {
+        // 键序可完整切分且与转换拼音一致（fan/da 等无缩写音节）时，整串
+        // 必是真实拼音输入：不查英文词典，避免同形英文词条压过中文候选。
+        // 键序与转换拼音不一致的偶然切分（python 等）is_fully_segmented
+        // 本为 false，走下方拆分/软匹配路径，英文候选不受影响。
+        return;
+    }
+
+    push_lowercase_candidates(dict, raw_code, words_of, acc);
+}
+
+/// 大写路径（混拼意图）：整段英文前缀 + 词典驱动的多段拆分 + 拼音部分解码。
+fn push_uppercase_candidates(
+    dict: &crate::EnglishDict,
+    raw_code: &str,
+    prefix_texts: &[String],
+    words_of: &dyn Fn(&str) -> Vec<String>,
+    acc: &mut CandidateSet<'_>,
+) {
+    // (a) 整段英文：把整串当作英文前缀（精确/近长限制，PR 不会失真成
+    //     practicable），展示文本按用户输入的原始大小写回显。
+    //     覆盖纯大写连打（HELLO → HELLO）与首字母大写（Hello → Hello）。
+    for (i, word) in uppercase_words(dict, raw_code).iter().enumerate().take(5) {
+        let cased = cased_to(word, raw_code);
+        acc.push_or_boost(cased, 100 - i as i64 * 5, Some("英文".to_string()));
+    }
+
+    // (b) 词典驱动的多段拆分：英文词按词典精确命中定位（大小写不敏感，
+    //     回显原文段），残余交由拼音解码或继续拆分；不被词典覆盖的
+    //     大写字母（如句末 PR）原样保留。`ReviewvegePR` → Review+这个+PR。
+    for (i, text) in mixed_segment_combos(dict, raw_code, words_of, 0)
+        .iter()
+        .enumerate()
+        .take(9)
+    {
+        acc.push_or_boost(text.clone(), 95 - i as i64, Some("英文".to_string()));
+    }
+    // 拼音部分解码产物（整句/组合层）仍是合法候选
+    for (i, text) in prefix_texts.iter().enumerate().take(3) {
+        acc.push_or_boost(text.clone(), 90 - i as i64, Some("英文".to_string()));
+    }
+}
+
+/// 全小写路径：整串拆分（三段交叉组合）+ 整串混输软匹配。
+/// 同形英文词条压过中文候选的排除发生在 `english_layer` 的提前返回：
+/// 到达此处的键序必然与转换拼音不完全一致，无需再按同形跳过。
+fn push_lowercase_candidates(
+    dict: &crate::EnglishDict,
+    raw_code: &str,
+    words_of: &dyn Fn(&str) -> Vec<String>,
+    acc: &mut CandidateSet<'_>,
+) {
+    let n = raw_code.len();
+
+    // 整串拆分：在任意位置找完整英文词段（长度 >=3，精确命中），
+    // 更长的英文段更具体，优先尝试
+    for (start, end, hits) in english_segments(dict, raw_code) {
+        // 整串即英文词：交由下方软匹配路径（保留「混输」注释与更高分数）
+        if start == 0 && end == n {
+            continue;
+        }
+        let prefix = &raw_code[..start];
+        let suffix = &raw_code[end..];
+        // 空残余视为「无拼音段」；非空残余必须能完整拼音解码，否则该切分无效
+        let prefix_words = if prefix.is_empty() {
+            vec![String::new()]
+        } else {
+            words_of(prefix)
+        };
+        let suffix_words = if suffix.is_empty() {
+            vec![String::new()]
+        } else {
+            words_of(suffix)
+        };
+        // 两端都解不动：英文词单独兜底，避免混拼输入直接落空
+        if prefix_words.is_empty() && suffix_words.is_empty() {
+            for (wi, word) in hits.iter().enumerate().take(3) {
+                acc.push_or_boost(word.clone(), 50 - wi as i64, Some("英文".to_string()));
+            }
+            continue;
+        }
+        for (wi, word) in hits.iter().enumerate().take(2) {
+            for (pi, pw) in prefix_words.iter().take(3).enumerate() {
+                for (si, sw) in suffix_words.iter().take(3).enumerate() {
+                    acc.push_or_boost(
+                        format!("{pw}{word}{sw}"),
+                        130 - wi as i64 * 10 - (pi + si) as i64 * 5,
+                        Some("英文".to_string()),
+                    );
+                }
+            }
+        }
+        // 最长有效英文段命中即止，避免较短切分的低分组合淹没候选
+        break;
+    }
+
+    // 整串软匹配：整串查混输词表（如 xguang → X光），精确命中优先。
+    // 过短的残余串（双拼 pending 状态下的 1-2 键）噪声高，不触发
+    let lower = raw_code.to_lowercase();
+    if lower.chars().count() < 3 {
+        return;
+    }
+    for (i, text) in dict.prefix_lookup(&lower).into_iter().enumerate().take(6) {
+        acc.push_or_replace(text, 120 - i as i64 * 10, Some("混输".to_string()));
+    }
+}
+
+/// 英文词段扫描的子串长度上限：词典最长条目远小于此，截断可把
+/// O(n²) 子串枚举压成 O(n·24)，避免按键热路径的长串扫描
+const MAX_ENGLISH_SEG_LEN: usize = 24;
+
+/// 在编码串中定位可精确命中的完整英文词段（长度 >=3），按段长降序、同长按起点升序。
+/// 匹配大小写不敏感（词典键为小写归一）；调用方以 `code[start..end]`
+/// 原文段回显，保留用户输入的大小写。
+fn english_segments(dict: &crate::EnglishDict, code: &str) -> Vec<(usize, usize, Vec<String>)> {
+    let n = code.len();
+    let mut splits: Vec<(usize, usize, Vec<String>)> = Vec::new();
+    for start in 0..n {
+        let end_cap = n.min(start + MAX_ENGLISH_SEG_LEN);
+        for end in (start + 3)..=end_cap {
+            let seg = &code[start..end];
+            if !seg.chars().all(|c| c.is_ascii_alphabetic()) {
+                break;
+            }
+            let hits = dict.lookup_exact(&seg.to_lowercase());
+            if !hits.is_empty() {
+                splits.push((start, end, hits));
+            }
+        }
+    }
+    splits.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)));
+    splits.truncate(6);
+    splits
+}
+
+/// 按用户输入的大小写回显候选：typed 中为大写的位置，word 对应字符也大写
+/// （词典侧为小写归一键；typed 更长时余下字符保持词典原样）。
+fn cased_to(word: &str, typed: &str) -> String {
+    word.chars()
+        .enumerate()
+        .map(|(i, c)| {
+            if typed.chars().nth(i).is_some_and(|t| t.is_ascii_uppercase()) {
+                c.to_ascii_uppercase()
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// 把编码串切成连续同大小写的字母游程：`bhworeviewvegePR` →
+/// [(false, "bhworeviewvege"), (true, "PR")]。
+/// 词典驱动的多段混拼：在 code 中找词典英文词段（大小写不敏感、按原文段
+/// 回显），两侧残余递归处理（拼音解码 / 继续找词 / 原样兜底），返回组合文本。
+/// 如 `ReviewvegePR` → Review + 这个 + PR。最多递归 3 层，总量截断 9。
+fn mixed_segment_combos(
+    dict: &crate::EnglishDict,
+    code: &str,
+    words_of: &dyn Fn(&str) -> Vec<String>,
+    depth: usize,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if depth > 3 {
+        return out;
+    }
+    for (start, end, hits) in english_segments(dict, code) {
+        let prefix = &code[..start];
+        let suffix = &code[end..];
+        let pws = mixed_side_candidates(dict, prefix, words_of, depth);
+        let sws = mixed_side_candidates(dict, suffix, words_of, depth);
+        // 命中词按原文段回显（保留用户输入的大小写）
+        let seg_text = &code[start..end];
+        for word in hits.iter().take(2) {
+            let shown = cased_to(word, seg_text);
+            for pw in pws.iter().take(3) {
+                for sw in sws.iter().take(3) {
+                    out.push(format!("{pw}{shown}{sw}"));
+                }
+            }
+        }
+        if !out.is_empty() {
+            break; // 最长命中的英文段最具体，命中即止
+        }
+    }
+    out.truncate(9);
+    out
+}
+
+/// 多段混拼中一侧残余的候选：空 → [""]；全小写 → 拼音解码，解不动时
+/// 递归找内含英文词；含大写 → 递归拆分，无词典词命中时把尾部大写游程
+/// 原样保留、前部小写交拼音解码（`vegePR` → 这个PR）。
+fn mixed_side_candidates(
+    dict: &crate::EnglishDict,
+    seg: &str,
+    words_of: &dyn Fn(&str) -> Vec<String>,
+    depth: usize,
+) -> Vec<String> {
+    if seg.is_empty() {
+        return vec![String::new()];
+    }
+    let has_upper = seg.chars().any(|c| c.is_ascii_uppercase());
+    if !has_upper {
+        let words = words_of(seg);
+        if !words.is_empty() {
+            return words;
+        }
+        return mixed_segment_combos(dict, seg, words_of, depth + 1);
+    }
+    let nested = mixed_segment_combos(dict, seg, words_of, depth + 1);
+    if !nested.is_empty() {
+        return nested;
+    }
+    // 尾部大写游程的起点：最后一个小写字母之后
+    let tail_start = seg
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_ascii_lowercase())
+        .map(|(i, _)| i + 1)
+        .unwrap_or(0);
+    let (head, tail) = seg.split_at(tail_start.min(seg.len()));
+    if head.is_empty() {
+        return vec![tail.to_string()];
+    }
+    let head_words = words_of(head);
+    if head_words.is_empty() {
+        return vec![seg.to_string()];
+    }
+    head_words.iter().map(|w| format!("{w}{tail}")).collect()
+}
+
+/// 大写英文段的词条：
+/// - 整段精确命中优先（用户敲 `PR` 就要 `PR`，而非以 pr 开头的长词）；
+/// - 否则取长度接近的前缀匹配——`prefix_lookup("pr")` 会把 `practicable`
+///   按首字母大写回显成 `PRacticable` 这类失真长词，直接排除；
+/// - 词典无命中时不产出候选（无意义的原样串不上候选窗）。
+fn uppercase_words(dict: &crate::EnglishDict, tail: &str) -> Vec<String> {
+    let lower = tail.to_lowercase();
+    let exact = dict.lookup_exact(&lower);
+    if !exact.is_empty() {
+        return exact;
+    }
+    let max_len = tail.chars().count() + 2;
+    let near: Vec<String> = dict
+        .prefix_lookup(&lower)
+        .into_iter()
+        .filter(|w| w.chars().count() <= max_len)
+        .take(5)
+        .collect();
+    if near.is_empty() { Vec::new() } else { near }
+}
+
 fn handle_tab_key(core: &mut dyn SchemeKeyCore) -> SchemeResult {
     // 整句上屏：校验 LLM 补全仍匹配当前编码与选中项，匹配则拼入
     let candidates = core.candidates_now();
@@ -684,20 +898,15 @@ fn handle_char_key(
         return SchemeResult::Ignored;
     }
     let ch = key.key.chars().next().unwrap();
-    // 开始输入时，如果按住 Shift 或 CapsLock，进入临时英文模式
-    if core.typed_code().is_empty()
-        && ch.is_ascii_alphabetic()
-        && (key.modifiers.shift || key.modifiers.capslock)
-    {
-        *core.temp_english_buffer() = Some(ch.to_string());
-        return SchemeResult::Composing {
-            code: ch.to_string(),
-            candidates: vec![],
-            selected_index: 0,
-            expanded: false,
-        };
-    }
-    match core.codec_push(ch) {
+    // 组合过程中按住 Shift/CapsLock 的字母：以大写落入编码串（混拼的英文段硬边界）。
+    // 空编码时按住 Shift/CapsLock 敲字母同样以大写起头——临时英文不再是独立缓冲，
+    // 与后续小写拼音段共用同一套混拼候选与 Space/Enter 上屏语义。
+    let upper = if (key.modifiers.shift || key.modifiers.capslock) && ch.is_ascii_alphabetic() {
+        ch.to_ascii_uppercase()
+    } else {
+        ch
+    };
+    match core.codec_push(upper) {
         CodecState::Accepted | CodecState::Complete => {
             core.on_codec_changed();
             let code = core.composing_code();

@@ -39,6 +39,8 @@ pub struct PinyinScheme {
     cached_version: u64,
     /// 按键会话共享状态（英文缓冲/引号配对/补全/导航，与双拼同构）
     compose: ComposeState,
+    /// 英文/中英混输词库（未配置时为 None，无英文候选）
+    english: Option<Arc<crate::EnglishDict>>,
 }
 
 impl Default for PinyinScheme {
@@ -69,6 +71,7 @@ impl PinyinScheme {
             input_version: 0,
             cached_version: 0,
             compose: ComposeState::new(),
+            english: None,
         };
         scheme.lm.load_user_bigram(&bigram_path);
         scheme
@@ -76,6 +79,12 @@ impl PinyinScheme {
 
     pub fn with_user_dict(mut self, user_dict: Arc<Mutex<UserDictionary>>) -> Self {
         self.learning.with_user_dict(user_dict);
+        self
+    }
+
+    /// 挂载英文/中英混输词库（由 SchemeRegistry 按 `en_dicts/` 目录装配）
+    pub fn with_english_dict(mut self, dict: Arc<crate::EnglishDict>) -> Self {
+        self.english = Some(dict);
         self
     }
 
@@ -141,8 +150,48 @@ impl PinyinScheme {
         let is_fully_segmented =
             !spaced_code.is_empty() && full_code == spaced_code.replace(' ', "");
 
+        // 中英混拼层：拼音覆盖不了的大写英文段/混输编码在此并入候选
+        if let Some(en) = &self.english {
+            let prefix_texts: Vec<String> = decoded_map
+                .values()
+                .filter(|r| r.is_partial)
+                .map(|r| r.text.clone())
+                .take(3)
+                .collect();
+            // 键段 → 拼音词候选：段必须能被完整切分为音节才产出
+            let codec_dict = self.dictionary.as_ref();
+            let words_of = |seg: &str| -> Vec<String> {
+                let mut c = PinyinCodec::new();
+                for ch in seg.chars() {
+                    c.push(ch);
+                }
+                let reseg = c.syllables_resegmented();
+                if seg.is_empty() || seg != reseg.join("") {
+                    return Vec::new();
+                }
+                codec_dict
+                    .lookup(&reseg.join(" "))
+                    .into_iter()
+                    .map(|cand| cand.text)
+                    .take(3)
+                    .collect()
+            };
+            scheme_helpers::english_layer(
+                en,
+                &full_code,
+                is_fully_segmented,
+                &prefix_texts,
+                &words_of,
+                &mut acc,
+            );
+        }
+
         // 分层排序：用户词 > 整句精确匹配 > 组合 > 前缀匹配 > 简拼匹配
         sort_candidates(&mut candidates, syllable_count, is_fully_segmented);
+        // 混拼意图（编码含大写英文段）：英文/混输候选置顶
+        if full_code.chars().any(|c| c.is_ascii_uppercase()) {
+            scheme_helpers::promote_mixed_english(&mut candidates);
+        }
 
         self.last_query = Some((full_code.clone(), candidates.clone()));
         self.learning.last_decoded = decoded_map;
@@ -440,28 +489,28 @@ mod tests {
         let mut scheme = PinyinScheme::new();
         let ctx = InputContext::caret(0, 0, 20);
 
-        // Shift+字母 进入临时英文模式
+        // Shift+字母：以大写进入合成（临时英文并入混拼链路）
         let r = scheme.handle_key(&shift_key_event("a"), &ctx);
-        assert!(matches!(r, SchemeResult::Composing { ref code, .. } if code == "a"));
+        assert!(matches!(r, SchemeResult::Composing { ref code, .. } if code == "A"));
 
         // 继续追加字母
         let _ = scheme.handle_key(&shift_key_event("b"), &ctx);
 
-        // Space 结束上屏：临时英文上屏（temporary_english=true，带尾随空格）
+        // Space 结束上屏：无候选时原样上屏（temporary_english=true，带尾随空格）
         let r = scheme.handle_key(&key_event("Space"), &ctx);
         assert!(
-            matches!(r, SchemeResult::Committed { ref text, temporary_english: true } if text == "ab "),
-            "临时英文 Space 上屏应标记 temporary_english=true，实际: {:?}",
+            matches!(r, SchemeResult::Committed { ref text, temporary_english: true } if text == "AB "),
+            "无候选 Space 原样上屏应标记 temporary_english=true，实际: {:?}",
             r
         );
 
-        // 重新进入临时英文，Enter 结束上屏（不带空格）
+        // 重新起头，Enter 结束上屏（不带空格）
         let _ = scheme.handle_key(&shift_key_event("c"), &ctx);
         let _ = scheme.handle_key(&shift_key_event("d"), &ctx);
         let r = scheme.handle_key(&key_event("Enter"), &ctx);
         assert!(
-            matches!(r, SchemeResult::Committed { ref text, temporary_english: true } if text == "cd"),
-            "临时英文 Enter 上屏应标记 temporary_english=true，实际: {:?}",
+            matches!(r, SchemeResult::Committed { ref text, temporary_english: true } if text == "CD"),
+            "Enter 原样上屏应标记 temporary_english=true，实际: {:?}",
             r
         );
 
@@ -559,11 +608,11 @@ mod tests {
         let _ = scheme.handle_key(&shift_key_event("b"), &ctx);
         let r = scheme.handle_key(&key_event("Escape"), &ctx);
         assert_eq!(r, SchemeResult::Cancelled, "临时英文 Esc 应取消输入");
-        // 已退出临时英文模式：后续普通字母按拼音编码处理（非英文缓冲）
+        // 取消后重新以大写起头（临时英文并入混拼链路）
         let r = scheme.handle_key(&shift_key_event("c"), &ctx);
         assert!(
-            matches!(r, SchemeResult::Composing { ref code, .. } if code == "c"),
-            "取消临时英文后 Shift+字母 应重新进入临时英文，实际: {:?}",
+            matches!(r, SchemeResult::Composing { ref code, .. } if code == "C"),
+            "取消后 Shift+字母 应以大写重新进入合成，实际: {:?}",
             r
         );
     }
@@ -1293,10 +1342,10 @@ mod tests {
         );
     }
 
-    /// 混合回退结果按 word_codes 逐词学习，拼音占位段（空编码）跳过
+    /// 无字后缀不再产出拼音占位候选（连同混合上屏），故也没有任何学习写入
     #[test]
     fn test_hybrid_commit_learns_prefix_skips_placeholder() {
-        // 词库只有 "zhong guo" -> 中国，"ren" 无任何词条（占位段 ren）
+        // 词库只有 "zhong guo" -> 中国，"ren" 无任何词条（无字后缀）
         let dict = build_dict(&[("zhong guo", "中国", 120)]);
         let user_dict = Arc::new(Mutex::new(UserDictionary::open_in_memory()));
         let mut scheme = PinyinScheme::with_dictionary(dict.clone(), isolated_bigram_path())
@@ -1307,33 +1356,26 @@ mod tests {
             let _ = scheme.handle_key(&key_event(ch), &ctx);
         }
         let candidates = scheme.current_candidates();
-        // 混合候选 "中国ren"（is_partial）
-        let idx = candidates
-            .iter()
-            .position(|c| c.text == "中国ren")
-            .expect("应存在混合候选 中国ren");
-        let _ = scheme.select_candidate(idx);
+        // 无字后缀的占位候选（"中国ren"）不再出现
+        assert!(
+            candidates.iter().all(|c| c.text != "中国ren"),
+            "无字后缀不应产出拼音占位候选，实际: {:?}",
+            candidates
+                .iter()
+                .take(8)
+                .map(|c| &c.text)
+                .collect::<Vec<_>>()
+        );
 
-        // 前缀词 "中国" 应学到；占位段 "ren" 编码为空，不学习
+        // 未选中任何候选：不应有学习写入
         let learned = user_dict
             .lock()
             .unwrap()
             .lookup(SchemeId::Pinyin, "zhong guo");
         assert!(
-            learned.iter().any(|c| c.text == "中国"),
-            "混合上屏的前缀词应学到，实际: {:?}",
+            learned.is_empty(),
+            "未上屏不应学习任何词条，实际: {:?}",
             learned
-        );
-
-        // 占位段 "ren" 也不应作为词进入个人 Bigram：过滤后仅观测 (<s> → 中国)，
-        // 参照模型手工注入同一观测，评分应逐位一致；若占位段被观测，
-        // context_totals 多出 "中国"，评分被插值拉低而不等
-        let mut reference = dict.build_language_model();
-        reference.observe_user_transition(None, "中国", 1);
-        assert_eq!(
-            scheme.lm.score_transition("中国", "ren", 1),
-            reference.score_transition("中国", "ren", 1),
-            "占位段不应作为前词进入个人 Bigram"
         );
     }
 
@@ -1541,5 +1583,135 @@ mod tests {
             "flush_pending 应把防抖窗口内的观测写入磁盘: before={score_before} after={score_after}"
         );
         let _ = std::fs::remove_file(&bigram_path);
+    }
+
+    /// 从临时 `en_dicts` 目录构建仅含混输表的英文词典
+    fn english_dict_with(entries: &[(&str, &str)]) -> Arc<crate::EnglishDict> {
+        let dir = tempfile::tempdir().unwrap();
+        let content = entries
+            .iter()
+            .map(|(t, c)| format!("{t}\t{c}\n"))
+            .collect::<String>();
+        std::fs::create_dir_all(dir.path()).unwrap();
+        std::fs::write(dir.path().join("cn_en.txt"), content).unwrap();
+        crate::EnglishDict::load(dir.path()).unwrap().into()
+    }
+
+    #[test]
+    fn test_mixed_code_soft_lookup() {
+        // 无大写但拼音无法完整切分的串：查混输词表兜底（xguang → X光）
+        let dict = build_dict(&[("guang", "光", 100)]);
+        let en = english_dict_with(&[("X光", "xguang")]);
+        let mut scheme =
+            PinyinScheme::with_dictionary(dict, isolated_bigram_path()).with_english_dict(en);
+        let ctx = InputContext::caret(0, 0, 20);
+
+        for ch in "xguang".chars() {
+            let _ = scheme.handle_key(&key_event(&ch.to_string()), &ctx);
+        }
+        let candidates = scheme.current_candidates();
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c.text == "X光" && c.comment.as_deref() == Some("混输")),
+            "混输词表命中应为候选，实际: {candidates:?}"
+        );
+    }
+
+    #[test]
+    fn test_uppercase_tail_forces_english() {
+        // 大写是英文段硬边界：da+Git 中 Git 不再按拼音切分，英文词入候选
+        let dict = build_dict(&[("da", "大", 100)]);
+        let en = english_dict_with(&[("Git", "git")]);
+        let mut scheme =
+            PinyinScheme::with_dictionary(dict, isolated_bigram_path()).with_english_dict(en);
+        let ctx = InputContext::caret(0, 0, 20);
+
+        for ch in "da".chars() {
+            let _ = scheme.handle_key(&key_event(&ch.to_string()), &ctx);
+        }
+        for ch in "git".chars() {
+            let _ = scheme.handle_key(&shift_key_event(&ch.to_string()), &ctx);
+        }
+        let candidates = scheme.current_candidates();
+        assert!(
+            candidates.iter().any(|c| c.text == "大GIT"),
+            "大写英文段应与拼音前缀组合并按大写回显，实际: {candidates:?}"
+        );
+    }
+
+    #[test]
+    fn test_no_uppercase_full_pinyin_skips_english() {
+        // 拼音完整切分且无大写：英文层不介入，普通拼音候选不受干扰
+        let dict = build_dict(&[("da", "大", 100)]);
+        let en = english_dict_with(&[("Git", "git"), ("大", "da")]);
+        let mut scheme =
+            PinyinScheme::with_dictionary(dict, isolated_bigram_path()).with_english_dict(en);
+        let ctx = InputContext::caret(0, 0, 20);
+
+        for ch in "da".chars() {
+            let _ = scheme.handle_key(&key_event(&ch.to_string()), &ctx);
+        }
+        let candidates = scheme.current_candidates();
+        assert!(
+            candidates.iter().all(|c| c.text != "git"),
+            "完整拼音切分不应触发英文软匹配，实际: {candidates:?}"
+        );
+    }
+
+    #[test]
+    fn test_pinyin_syllable_not_shadowed_by_english_exact() {
+        // 回归：she/song/fan 等合法拼音音节恰是英文词条（she/song/fan），
+        // 完整切分时不得产出「英文」候选压过中文词
+        let dict = build_dict(&[("she", "社", 100)]);
+        let en = english_dict_with(&[("she", "she")]);
+        let mut scheme =
+            PinyinScheme::with_dictionary(dict, isolated_bigram_path()).with_english_dict(en);
+        let ctx = InputContext::caret(0, 0, 20);
+
+        for ch in "she".chars() {
+            let _ = scheme.handle_key(&key_event(&ch.to_string()), &ctx);
+        }
+        let candidates = scheme.current_candidates();
+        assert!(
+            candidates.iter().all(|c| c.text != "she"),
+            "合法拼音音节不应产出同形英文候选，实际: {candidates:?}"
+        );
+    }
+
+    #[test]
+    fn test_real_dict_mixed_english() {
+        // 真实词库 + 真实英文词库的组合冒烟测试
+        let dict_path = std::path::Path::new("../../assets/dicts/rime_ice.dict.yaml");
+        let en_dir = std::path::Path::new("../../assets/dicts/en_dicts");
+        if !dict_path.exists() || !en_dir.exists() {
+            println!("跳过测试：真实词库不存在");
+            return;
+        }
+        let dict = Arc::new(RimeDict::from_rime_dict_cached(dict_path, env::temp_dir()).unwrap());
+        let en = crate::EnglishDict::load(en_dir).unwrap();
+        let mut scheme = PinyinScheme::with_dictionary(dict, isolated_bigram_path())
+            .with_english_dict(en.into());
+        let ctx = InputContext::caret(0, 0, 20);
+
+        // nihao + Hello（大写）：应产出以 Hello 结尾的混合候选
+        //（en.dict.yaml 无裸词 "git"，选实际存在的 "hello"）
+        for ch in "nihao".chars() {
+            let _ = scheme.handle_key(&key_event(&ch.to_string()), &ctx);
+        }
+        for ch in "hello".chars() {
+            let _ = scheme.handle_key(&shift_key_event(&ch.to_string()), &ctx);
+        }
+        let candidates = scheme.current_candidates();
+        assert!(
+            candidates.iter().any(|c| c.text.ends_with("HELLO")),
+            "真实词库下应有 …HELLO 混合候选（按用户输入大小写回显），english挂载={}，实际前5: {:?}",
+            scheme.english.is_some(),
+            candidates
+                .iter()
+                .take(5)
+                .map(|c| &c.text)
+                .collect::<Vec<_>>()
+        );
     }
 }

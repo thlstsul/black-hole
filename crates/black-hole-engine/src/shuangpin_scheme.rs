@@ -41,6 +41,8 @@ pub struct ShuangpinScheme {
     cached_version: u64,
     /// 按键会话共享状态（英文缓冲/引号配对/补全/导航，与拼音同构）
     compose: ComposeState,
+    /// 英文/中英混输词库（未配置时为 None，无英文候选）
+    english: Option<Arc<crate::EnglishDict>>,
 }
 
 impl Default for ShuangpinScheme {
@@ -75,6 +77,7 @@ impl ShuangpinScheme {
             input_version: 0,
             cached_version: 0,
             compose: ComposeState::new(),
+            english: None,
         };
         scheme.lm.load_user_bigram(&bigram_path);
         scheme
@@ -82,6 +85,12 @@ impl ShuangpinScheme {
 
     pub fn with_user_dict(mut self, user_dict: Arc<Mutex<UserDictionary>>) -> Self {
         self.learning.with_user_dict(user_dict);
+        self
+    }
+
+    /// 挂载英文/中英混输词库（由 SchemeRegistry 按 `en_dicts/` 目录装配）
+    pub fn with_english_dict(mut self, dict: Arc<crate::EnglishDict>) -> Self {
+        self.english = Some(dict);
         self
     }
 
@@ -145,13 +154,76 @@ impl ShuangpinScheme {
             syllable_count
         };
 
+        // 中英混拼层：拼音覆盖不了的大写英文段在此并入候选（双拼不加载混输表）
+        // 「拼音覆盖」按键序 vs 转换拼音（含 pending 声母）判定：无缩写音节
+        // （fan/da 等）键序与转换拼音字面相同，属真实拼音输入，英文词典不介入；
+        // 键序与转换拼音不一致的偶然切分（python 等）则继续走英文层
+        let pinyin_covered = if has_pending {
+            self.codec
+                .spaced_code_with_pending_initial()
+                .is_some_and(|s| s.replace(' ', "") == input_code)
+        } else {
+            !spaced_code.is_empty() && spaced_code.replace(' ', "") == input_code
+        };
+        if let Some(en) = &self.english {
+            let prefix_texts: Vec<String> = decoded_map
+                .values()
+                .filter(|r| r.is_partial)
+                .map(|r| r.text.clone())
+                .take(3)
+                .collect();
+            // 键段 → 拼音词候选：段必须能两两配对完整解析为音节才产出
+            let codec_dict = self.dictionary.as_ref();
+            let words_of = |seg: &str| -> Vec<String> {
+                if seg.chars().any(|c| c.is_ascii_uppercase()) {
+                    return Vec::new();
+                }
+                let mut c = ShuangpinCodec::new();
+                for ch in seg.chars() {
+                    c.push(ch);
+                }
+                if c.has_pending() {
+                    return Vec::new();
+                }
+                let spaced = c.spaced_code();
+                if spaced.is_empty() {
+                    return Vec::new();
+                }
+                codec_dict
+                    .lookup(&spaced)
+                    .into_iter()
+                    .map(|cand| cand.text)
+                    .take(3)
+                    .collect()
+            };
+            // 原始按键串（而非转换后的全拼）：英文词以用户实际敲的键命中词典，
+            // 否则双拼键序已被转成拼音，英文查询永远失配
+            scheme_helpers::english_layer(
+                en,
+                &input_code,
+                pinyin_covered,
+                &prefix_texts,
+                &words_of,
+                &mut acc,
+            );
+        }
+
         sort_candidates(
             &mut candidates,
             eff_syl_count,
             is_fully_segmented || has_pending,
         );
+        // 混拼意图（编码含大写英文段）：英文/混输候选置顶
+        if input_code.chars().any(|c| c.is_ascii_uppercase()) {
+            scheme_helpers::promote_mixed_english(&mut candidates);
+        }
 
-        if !candidates.is_empty() && !is_fully_segmented && !has_pending {
+        // 混拼输入（含英文/混输候选）不交给 ranker 重排：编码串含大写英文
+        // 段时语言模型分数不可靠，重排会把英文候选压到拼音候选之后
+        let has_english_candidate = candidates
+            .iter()
+            .any(|c| matches!(c.comment.as_deref(), Some("英文") | Some("混输")));
+        if !candidates.is_empty() && !is_fully_segmented && !has_pending && !has_english_candidate {
             self.ranker.rank(&full_code, &mut candidates);
         }
         let sort_elapsed = t.elapsed();
@@ -205,6 +277,26 @@ impl ShuangpinScheme {
                     Some("整句".to_string())
                 };
                 acc.push(result.text, (result.score * 100.0) as i64, comment);
+            }
+
+            // 尾音节无字（双拼键序偶然转出 pong 等）时渐进匹配断掉：
+            // 用已确定音节的精确匹配补全候选（de → 的/得/德）。不用前缀
+            // 渐进查询——ps 键序已确定下个音节是 p 声母，deng（等级）等
+            // de* 渐进词是噪声
+            if !decoded_map.is_empty() && decoded_map.values().all(|r| r.is_partial) {
+                let spaced = self.codec.spaced_code();
+                let parts: Vec<&str> = spaced.split(' ').collect();
+                for take in (1..parts.len()).rev() {
+                    let query = parts[..take].join(" ");
+                    let hits = self.dictionary.lookup(&query);
+                    if hits.is_empty() {
+                        continue;
+                    }
+                    for cand in hits.into_iter().take(9) {
+                        acc.push_or_boost(cand.text, cand.score, Some("组合".to_string()));
+                    }
+                    break;
+                }
             }
         }
         (decoded_map, started.elapsed())
@@ -456,32 +548,187 @@ mod tests {
     }
 
     #[test]
+    fn test_bangwo_review_this_pr_visible() {
+        // 帮我(bhwo) + Review(词典词，仅首字母大写) + vege(这个) + PR(大写兜底)
+        // 真实装配路径下混拼候选应可见且排在前几名
+        let dict_path = std::path::Path::new("../../assets/dicts/rime_ice.dict.yaml");
+        let en_dir = std::path::Path::new("../../assets/dicts/en_dicts");
+        if !dict_path.exists() || !en_dir.exists() {
+            println!("跳过测试：真实词库不存在");
+            return;
+        }
+        // 隔离词库编译缓存，避免与并行测试争用用户目录缓存
+        let cache = tempfile::tempdir().unwrap();
+        let registry =
+            crate::SchemeRegistry::with_dict_path(dict_path.to_string_lossy().to_string())
+                .with_cache_dir(cache.path());
+        let mut scheme = registry.create_scheme(black_hole_shared::SchemeId::Shuangpin);
+        let ctx = InputContext::caret(0, 0, 20);
+
+        let mut last = SchemeResult::Composing {
+            code: String::new(),
+            candidates: Vec::new(),
+            selected_index: 0,
+            expanded: false,
+        };
+        for (k, shifted) in [
+            ("b", false),
+            ("h", false),
+            ("w", false),
+            ("o", false),
+            ("R", true),
+            ("e", false),
+            ("v", false),
+            ("i", false),
+            ("e", false),
+            ("w", false),
+            ("v", false),
+            ("e", false),
+            ("g", false),
+            ("e", false),
+            ("P", true),
+            ("R", true),
+        ] {
+            let key = if shifted {
+                shift_key_event(k)
+            } else {
+                key_event(k)
+            };
+            last = scheme.handle_key(&key, &ctx);
+        }
+        let candidates = match last {
+            SchemeResult::Composing { candidates, .. } => candidates,
+            other => panic!("预期组合态，实际: {other:?}"),
+        };
+        let pos = candidates.iter().position(|c| c.text == "帮我Review这个PR");
+        assert!(
+            pos.is_some_and(|p| p < 5),
+            "帮我Review这个PR 应可见且靠前，实际位置: {pos:?}，候选: {:?}",
+            candidates
+                .iter()
+                .take(8)
+                .map(|c| &c.text)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_deps_offers_full_syllable_candidates() {
+        // deps = de + ps（ps→pong 转换无字）：渐进匹配断掉后，de 音节的
+        // 全部词典候选（的/得/德…）仍应补全进候选，而不是只剩一个「的」
+        let mut scheme = ShuangpinScheme::with_dictionary(
+            Box::new(build_dict(&[
+                ("de", "的", 100),
+                ("de", "得", 90),
+                ("de", "德", 80),
+            ])),
+            isolated_bigram_path(),
+        );
+        let ctx = InputContext::caret(0, 0, 20);
+
+        for ch in "deps".chars() {
+            let _ = scheme.handle_key(&key_event(&ch.to_string()), &ctx);
+        }
+        let candidates = scheme.current_candidates();
+        assert!(
+            candidates.iter().any(|c| c.text == "得") && candidates.iter().any(|c| c.text == "德"),
+            "de 音节的全部词典候选应补全进候选，实际: {:?}",
+            candidates
+                .iter()
+                .take(8)
+                .map(|c| &c.text)
+                .collect::<Vec<_>>()
+        );
+        // 精确音节匹配：de* 渐进词（等级=dengji、的人=deren）是噪声，不应出现
+        assert!(
+            candidates
+                .iter()
+                .all(|c| !matches!(c.text.as_str(), "等级" | "的人" | "的是")),
+            "不应出现 de* 渐进噪声候选，实际: {:?}",
+            candidates
+                .iter()
+                .take(8)
+                .map(|c| &c.text)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_mixed_case_english_word_with_pinyin() {
+        // 英文词不以大写游程切分：Review（仅首字母大写）+ vege(这个) + PR
+        // 应按词典命中定位英文段，组合出 Review这个PR，而不是按大小写切碎
+        let en = english_dict_with(&[("review", "review")]);
+        let mut scheme = ShuangpinScheme::with_dictionary(
+            Box::new(build_dict(&[("zhe ge", "这个", 100)])),
+            isolated_bigram_path(),
+        )
+        .with_english_dict(en);
+        let ctx = InputContext::caret(0, 0, 20);
+
+        let mut typed = String::from("R");
+        let _ = scheme.handle_key(&shift_key_event("R"), &ctx);
+        for ch in "eview".chars() {
+            let _ = scheme.handle_key(&key_event(&ch.to_string()), &ctx);
+            typed.push(ch);
+        }
+        for ch in "vege".chars() {
+            let _ = scheme.handle_key(&key_event(&ch.to_string()), &ctx);
+            typed.push(ch);
+        }
+        for ch in "PR".chars() {
+            let _ = scheme.handle_key(&shift_key_event(&ch.to_string()), &ctx);
+            typed.push(ch);
+        }
+
+        let candidates = scheme.current_candidates();
+        assert!(
+            candidates.iter().any(|c| c.text == "Review这个PR"),
+            "应组合出 Review这个PR，实际: {:?}",
+            candidates
+                .iter()
+                .take(8)
+                .map(|c| (&c.text, &c.comment))
+                .collect::<Vec<_>>()
+        );
+        // 大写游程切分会把 Review 错误拆成 R|evege，不应出现这类碎片组合
+        assert!(
+            candidates.iter().all(|c| !c.text.contains("RPR")),
+            "不应出现按游程切碎的组合，实际: {:?}",
+            candidates
+                .iter()
+                .take(8)
+                .map(|c| &c.text)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn test_temporary_english_commit_flags() {
         let mut scheme = ShuangpinScheme::new();
         let ctx = InputContext::caret(0, 0, 20);
 
-        // Shift+字母 进入临时英文模式
+        // Shift+字母：以大写进入合成（临时英文并入混拼链路）
         let r = scheme.handle_key(&shift_key_event("a"), &ctx);
-        assert!(matches!(r, SchemeResult::Composing { ref code, .. } if code == "a"));
+        assert!(matches!(r, SchemeResult::Composing { ref code, .. } if code == "A"));
 
         // 继续追加字母
         let _ = scheme.handle_key(&shift_key_event("b"), &ctx);
 
-        // Space 结束上屏：临时英文上屏（temporary_english=true，带尾随空格）
+        // Space 结束上屏：无候选时原样上屏（temporary_english=true，带尾随空格）
         let r = scheme.handle_key(&key_event("Space"), &ctx);
         assert!(
-            matches!(r, SchemeResult::Committed { ref text, temporary_english: true } if text == "ab "),
-            "临时英文 Space 上屏应标记 temporary_english=true，实际: {:?}",
+            matches!(r, SchemeResult::Committed { ref text, temporary_english: true } if text == "AB "),
+            "无候选 Space 原样上屏应标记 temporary_english=true，实际: {:?}",
             r
         );
 
-        // 重新进入临时英文，Enter 结束上屏（不带空格）
+        // 重新起头，Enter 结束上屏（不带空格）
         let _ = scheme.handle_key(&shift_key_event("c"), &ctx);
         let _ = scheme.handle_key(&shift_key_event("d"), &ctx);
         let r = scheme.handle_key(&key_event("Enter"), &ctx);
         assert!(
-            matches!(r, SchemeResult::Committed { ref text, temporary_english: true } if text == "cd"),
-            "临时英文 Enter 上屏应标记 temporary_english=true，实际: {:?}",
+            matches!(r, SchemeResult::Committed { ref text, temporary_english: true } if text == "CD"),
+            "Enter 原样上屏应标记 temporary_english=true，实际: {:?}",
             r
         );
 
@@ -1105,6 +1352,364 @@ mod tests {
             restarted.lm.score_transition("书", "法", 1)
                 > reference.score_transition("书", "法", 1),
             "重启后双拼跨句转移评分应仍生效"
+        );
+    }
+
+    /// 从临时 `en_dicts` 目录构建仅含英文表的词典
+    fn english_dict_with(entries: &[(&str, &str)]) -> Arc<crate::EnglishDict> {
+        let dir = tempfile::tempdir().unwrap();
+        let content = entries
+            .iter()
+            .map(|(t, c)| format!("{t}\t{c}\n"))
+            .collect::<String>();
+        std::fs::create_dir_all(dir.path()).unwrap();
+        std::fs::write(
+            dir.path().join("en.dict.yaml"),
+            format!("---\n...\n{content}"),
+        )
+        .unwrap();
+        crate::EnglishDict::load(dir.path()).unwrap().into()
+    }
+
+    #[test]
+    fn test_uppercase_tail_forces_english_shuangpin() {
+        // 大写起英文段：da+Git 中 Git 不参与双拼解析，英文词入候选
+        let en = english_dict_with(&[("Git", "git")]);
+        let mut scheme = ShuangpinScheme::with_dictionary(
+            Box::new(build_dict(&[("da", "大", 100)])),
+            isolated_bigram_path(),
+        )
+        .with_english_dict(en);
+        let ctx = InputContext::caret(0, 0, 20);
+
+        for ch in "da".chars() {
+            let _ = scheme.handle_key(&key_event(&ch.to_string()), &ctx);
+        }
+        for ch in "git".chars() {
+            let _ = scheme.handle_key(&shift_key_event(&ch.to_string()), &ctx);
+        }
+        let candidates = scheme.current_candidates();
+        assert!(
+            candidates.iter().any(|c| c.text == "大GIT"),
+            "大写英文段应与拼音前缀组合并按大写回显，实际: {candidates:?}"
+        );
+    }
+
+    #[test]
+    fn test_lowercase_raw_keys_hit_english_dict() {
+        // 回归：双拼键序会被转换成全拼，英文查询必须用原始按键串。
+        // 输入 "hello"（双拼下会被解析成若干音节/待定键），仍应命中英文词 hello
+        let en = english_dict_with(&[("hello", "hello")]);
+        let mut scheme = ShuangpinScheme::with_dictionary(
+            Box::new(build_dict(&[("da", "大", 100)])),
+            isolated_bigram_path(),
+        )
+        .with_english_dict(en);
+        let ctx = InputContext::caret(0, 0, 20);
+
+        for ch in "hello".chars() {
+            let _ = scheme.handle_key(&key_event(&ch.to_string()), &ctx);
+        }
+        let candidates = scheme.current_candidates();
+        assert!(
+            candidates.iter().any(|c| c.text == "hello"),
+            "双拼原始按键串应命中英文词，实际: {candidates:?}"
+        );
+    }
+
+    #[test]
+    fn test_pinyin_prefix_english_suffix_split() {
+        // 回归：uiyspython 应产出「使用python」，而非把 python 吞进双拼解析出乱码
+        let en = english_dict_with(&[("python", "python")]);
+        // 由双拼编解码器推导 "uiys" 的真实音节，动态构建中文词典
+        let mut c = ShuangpinCodec::new();
+        for ch in "uiys".chars() {
+            c.push(ch);
+        }
+        let spaced = c.spaced_code();
+        assert!(!spaced.is_empty() && !c.has_pending(), "uiys 应可完整解析");
+        let mut scheme = ShuangpinScheme::with_dictionary(
+            Box::new(build_dict(&[(spaced.as_str(), "使用", 100)])),
+            isolated_bigram_path(),
+        )
+        .with_english_dict(en);
+        let ctx = InputContext::caret(0, 0, 20);
+
+        for ch in "uiyspython".chars() {
+            let _ = scheme.handle_key(&key_event(&ch.to_string()), &ctx);
+        }
+        let candidates = scheme.current_candidates();
+        assert!(
+            candidates.iter().any(|c| c.text == "使用python"),
+            "拼音前缀 + 英文后缀应组合出 使用python，实际: {candidates:?}"
+        );
+    }
+
+    #[test]
+    fn test_english_prefix_pinyin_suffix_split() {
+        // 回归：pythonbmxp 不再空候选；英文前缀 + 可解码双拼后缀组合，
+        // 后缀解不动时至少英文词单独成候选
+        let en = english_dict_with(&[("python", "python")]);
+        let mut c = ShuangpinCodec::new();
+        for ch in "bmxp".chars() {
+            c.push(ch);
+        }
+        let spaced = c.spaced_code();
+        let mut entries: Vec<(&str, &str, i64)> = Vec::new();
+        if !c.has_pending() && !spaced.is_empty() {
+            entries.push((spaced.as_str(), "标注", 100));
+        }
+        let mut scheme = ShuangpinScheme::with_dictionary(
+            Box::new(build_dict(&entries)),
+            isolated_bigram_path(),
+        )
+        .with_english_dict(en);
+        let ctx = InputContext::caret(0, 0, 20);
+
+        for ch in "pythonbmxp".chars() {
+            let _ = scheme.handle_key(&key_event(&ch.to_string()), &ctx);
+        }
+        let candidates = scheme.current_candidates();
+        assert!(
+            candidates.iter().any(|c| c.text.starts_with("python")),
+            "英文前缀 + 双拼后缀应组合或至少单独成候选，实际: {candidates:?}"
+        );
+    }
+
+    #[test]
+    fn test_middle_english_segment_split() {
+        // 回归：uiyspythonbmxp → 拼音前缀 + 英文中段 + 双拼后缀，英文词不再被拼音解析吞掉
+        let en = english_dict_with(&[("python", "python")]);
+        let mut syllables = Vec::new();
+        for seg in ["uiys", "bmxp"] {
+            let mut c = ShuangpinCodec::new();
+            for ch in seg.chars() {
+                c.push(ch);
+            }
+            if !c.has_pending() && !c.spaced_code().is_empty() {
+                syllables.push((seg, c.spaced_code()));
+            }
+        }
+        let entries: Vec<(&str, &str, i64)> = syllables
+            .iter()
+            .map(|(_, spaced)| (spaced.as_str(), "使用", 100))
+            .collect();
+        let mut scheme = ShuangpinScheme::with_dictionary(
+            Box::new(build_dict(&entries)),
+            isolated_bigram_path(),
+        )
+        .with_english_dict(en);
+        let ctx = InputContext::caret(0, 0, 20);
+
+        for ch in "uiyspythonbmxp".chars() {
+            let _ = scheme.handle_key(&key_event(&ch.to_string()), &ctx);
+        }
+        let candidates = scheme.current_candidates();
+        assert!(
+            candidates.iter().any(|c| c.text.contains("python")),
+            "中段英文词应与两侧拼音段组合，实际: {candidates:?}"
+        );
+    }
+
+    #[test]
+    fn test_whole_string_english_when_pinyin_fully_segments() {
+        // 回归：python 整串在双拼下被两两配对解析（键序≠转换拼音，
+        // is_fully_segmented=false），走拆分/软匹配路径，英文词仍须
+        // 出现在候选前列，且不被「字数=音节数」对齐惩罚压到可见范围之外
+        let en = english_dict_with(&[("python", "python")]);
+        // 由双拼编解码器推导 "python" 的音节，构造与英文候选竞争的拼音词条
+        let mut codec = ShuangpinCodec::new();
+        for ch in "python".chars() {
+            codec.push(ch);
+        }
+        let spaced = codec.spaced_code();
+        let entries: Vec<(&str, &str, i64)> = if spaced.is_empty() {
+            vec![]
+        } else {
+            vec![(spaced.as_str(), "怕用某", 100)]
+        };
+        let mut scheme = ShuangpinScheme::with_dictionary(
+            Box::new(build_dict(&entries)),
+            isolated_bigram_path(),
+        )
+        .with_english_dict(en);
+        let ctx = InputContext::caret(0, 0, 20);
+
+        for ch in "python".chars() {
+            let _ = scheme.handle_key(&key_event(&ch.to_string()), &ctx);
+        }
+        let candidates = scheme.current_candidates();
+        let pos = candidates.iter().position(|c| c.text == "python");
+        assert!(
+            pos.is_some_and(|p| p < 3),
+            "整串英文词应排在候选前列，实际位置: {pos:?}，候选: {:?}",
+            candidates
+                .iter()
+                .take(8)
+                .map(|c| (&c.text, &c.comment))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_pinyin_keyorder_same_as_pinyin_not_shadowed() {
+        // 回归：无缩写音节的键序与转换拼音字面相同（fan/da/man），
+        // is_fully_segmented=true 时不得产出同形英文候选压过中文词
+        let en = english_dict_with(&[("fan", "fan")]);
+        let mut scheme = ShuangpinScheme::with_dictionary(
+            Box::new(build_dict(&[("fan", "饭", 100)])),
+            isolated_bigram_path(),
+        )
+        .with_english_dict(en);
+        let ctx = InputContext::caret(0, 0, 20);
+
+        for ch in "fan".chars() {
+            let _ = scheme.handle_key(&key_event(&ch.to_string()), &ctx);
+        }
+        let candidates = scheme.current_candidates();
+        assert!(
+            candidates.iter().all(|c| c.text != "fan"),
+            "键序与拼音相同的输入不应产出同形英文候选，实际: {candidates:?}"
+        );
+    }
+
+    #[test]
+    fn test_real_assembly_python_candidate_visible() {
+        // 真实装配路径复现：SchemeRegistry 按词库路径派生 en_dicts/ 后，
+        // 双拼键入 python 应能看到英文候选且排在前面
+        let dict_path = std::path::Path::new("../../assets/dicts/rime_ice.dict.yaml");
+        let en_dir = std::path::Path::new("../../assets/dicts/en_dicts");
+        if !dict_path.exists() || !en_dir.exists() {
+            println!("跳过测试：真实词库不存在");
+            return;
+        }
+        // 隔离词库编译缓存，避免与并行测试争用用户目录缓存
+        let cache = tempfile::tempdir().unwrap();
+        let registry =
+            crate::SchemeRegistry::with_dict_path(dict_path.to_string_lossy().to_string())
+                .with_cache_dir(cache.path());
+        let mut scheme = registry.create_scheme(black_hole_shared::SchemeId::Shuangpin);
+        let ctx = InputContext::caret(0, 0, 20);
+
+        let mut last = SchemeResult::Composing {
+            code: String::new(),
+            candidates: Vec::new(),
+            selected_index: 0,
+            expanded: false,
+        };
+        for ch in "python".chars() {
+            last = scheme.handle_key(&key_event(&ch.to_string()), &ctx);
+        }
+        let candidates = match last {
+            SchemeResult::Composing { candidates, .. } => candidates,
+            other => panic!("预期组合态，实际: {other:?}"),
+        };
+        let pos = candidates.iter().position(|c| c.text == "python");
+        assert!(
+            pos.is_some_and(|p| p < 5),
+            "真实装配下 python 应可见且靠前，实际位置: {pos:?}，候选: {:?}",
+            candidates
+                .iter()
+                .take(8)
+                .map(|c| (&c.text, &c.comment))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_uppercase_tail_with_mixed_head() {
+        // 回归：bhwo(帮我) + review(英文) + vege(这个) + PR(大写英文段硬边界)
+        // 大写段之前的部分须按完整混拼拆分，而不是只拿拼音前缀解码
+        let en_dir = std::path::Path::new("../../assets/dicts/en_dicts");
+        if !en_dir.exists() {
+            println!("跳过测试：真实英文词库不存在");
+            return;
+        }
+        let en = crate::EnglishDict::load(en_dir).unwrap();
+        let mut scheme = ShuangpinScheme::with_dictionary(
+            Box::new(build_dict(&[
+                ("bang wo", "帮我", 100),
+                ("zhe ge", "这个", 100),
+            ])),
+            isolated_bigram_path(),
+        )
+        .with_english_dict(en.into());
+        let ctx = InputContext::caret(0, 0, 20);
+
+        for ch in "bhworeviewvegePR".chars() {
+            let key = if ch.is_ascii_uppercase() {
+                shift_key_event(&ch.to_string())
+            } else {
+                key_event(&ch.to_string())
+            };
+            let _ = scheme.handle_key(&key, &ctx);
+        }
+        let candidates = scheme.current_candidates();
+        assert!(
+            candidates.iter().any(|c| c.text == "帮我review这个PR"),
+            "应产出「帮我review这个PR」，实际: {:?}",
+            candidates
+                .iter()
+                .take(8)
+                .map(|c| (&c.text, &c.comment))
+                .collect::<Vec<_>>()
+        );
+        // 前缀匹配不得把 practicable 之类长词回显成「PRacticable」失真候选
+        assert!(
+            candidates.iter().all(|c| !c.text.contains("PRacticable")),
+            "不应出现 PRacticable 失真候选，实际: {:?}",
+            candidates
+                .iter()
+                .take(8)
+                .map(|c| &c.text)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_temporary_english_regression_on_empty_code() {
+        // 回归：空编码时 Shift+字母以大写进入合成（不落编码串为小写）
+        let mut scheme = ShuangpinScheme::with_dictionary(
+            Box::new(build_dict(&[("da", "大", 100)])),
+            isolated_bigram_path(),
+        );
+        let ctx = InputContext::caret(0, 0, 20);
+        let r = scheme.handle_key(&shift_key_event("a"), &ctx);
+        assert!(
+            matches!(r, SchemeResult::Composing { ref code, .. } if code == "A"),
+            "空编码 Shift+字母应以大写进入合成，实际: {:?}",
+            r
+        );
+    }
+
+    #[test]
+    fn test_temporary_english_shows_candidates() {
+        // 放弃旧「按 Shift 不显示候选窗」行为：按住 Shift 敲大写字母，
+        // 候选窗应显示英文词典候选，且按用户输入的大写回显
+        let en = english_dict_with(&[("hello", "hello"), ("hi", "hi")]);
+        let mut scheme = ShuangpinScheme::with_dictionary(
+            Box::new(build_dict(&[("da", "大", 100)])),
+            isolated_bigram_path(),
+        )
+        .with_english_dict(en);
+        let ctx = InputContext::caret(0, 0, 20);
+
+        let r = scheme.handle_key(&shift_key_event("h"), &ctx);
+        let candidates = match r {
+            SchemeResult::Composing { candidates, .. } => candidates,
+            other => panic!("预期组合态，实际: {other:?}"),
+        };
+        assert!(
+            candidates.iter().any(|c| c.text == "Hi"),
+            "临时英文输入应显示英文候选并按大写回显，实际: {candidates:?}"
+        );
+
+        // 继续输入到整词精确命中：回显为全大写
+        let _ = scheme.handle_key(&shift_key_event("i"), &ctx);
+        let candidates = scheme.current_candidates();
+        assert!(
+            candidates.iter().any(|c| c.text == "HI"),
+            "整词精确命中应按大写回显，实际: {candidates:?}"
         );
     }
 }

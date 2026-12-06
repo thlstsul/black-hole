@@ -5,6 +5,7 @@
 //! 用户自定义绑定在进入方案前统一映射为标准键名，使热更新对各方案透明。
 
 pub mod builder;
+pub mod english_dict;
 pub mod graph_decoder;
 pub mod language_model;
 pub mod pinyin;
@@ -28,6 +29,7 @@ use black_hole_shared::{
     SchemeResult,
 };
 pub use builder::EngineBuilder;
+pub use english_dict::{EnglishDict, shared_english_dict};
 pub use graph_decoder::{DecodeResult, GraphDecoder, ScoringConfig, ScoringConfigBuilder};
 pub use language_model::LanguageModel;
 pub use pinyin::PinyinCodec;
@@ -101,7 +103,7 @@ pub trait CandidateRanker: Send {
 
 /// 按来源分层和字数优先级排序候选词
 ///
-/// 排序优先级：用户词 > 整句精确匹配 > 组合 > 前缀匹配 > 简拼匹配
+/// 排序优先级：用户词 > 整句精确匹配 > 英文/混输段 > 组合 > 前缀匹配 > 简拼匹配
 /// 输入完整切分时，字数等于音节数的候选额外优先
 pub fn sort_candidates(
     candidates: &mut [Candidate],
@@ -112,13 +114,19 @@ pub fn sort_candidates(
         let layer = |c: &Candidate| match c.comment.as_deref() {
             Some("用户") => 0,
             Some("整句") => 1,
-            Some("组合") => 2,
-            Some(s) if s.starts_with("简拼") => 4,
-            _ => 3,
+            Some("英文") | Some("混输") => 2,
+            Some("组合") => 3,
+            Some(s) if s.starts_with("简拼") => 5,
+            _ => 4,
         };
         let length_priority = |c: &Candidate| {
             if !is_fully_segmented {
                 return 2;
+            }
+            // 英文/混输候选的字数与音节数天然不对应（python 6 字 vs 3 音节），
+            // 不参与「字数 = 音节数」对齐惩罚，否则永远垫底不可见
+            if matches!(c.comment.as_deref(), Some("英文") | Some("混输")) {
+                return 0;
             }
             match c.text.chars().count().cmp(&syllable_count) {
                 Ordering::Equal => 0,

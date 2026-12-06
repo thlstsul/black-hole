@@ -13,14 +13,14 @@ winresource = { workspace = true }
 
 [dependencies]
 black-hole-shared = { workspace = true }
-rmp-serde = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-tracing-appender = { workspace = true }
-tracing-subscriber = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+rmp-serde = { workspace = true }
+tracing-appender = { workspace = true }
+tracing-subscriber = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -45,4 +45,4 @@ windows-core = "0.62"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pollster = "1.0"
-zbus = "5.19"
+zbus = "6.6"
