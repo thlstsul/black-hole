@@ -868,7 +868,9 @@ impl App {
                 let _ = ui_tx.send(UiCommand::HideCandidates);
                 Some(result)
             }
-            _ => {
+            // 按键/点选：走引擎处理后回传结果（穷尽列出，新增 EngineCommand
+            // 变体时此处编译报错，强制决定其分发路径）
+            EngineCommand::Key(_) | EngineCommand::SelectCandidate(_) => {
                 let mut engine = engine.lock().unwrap();
                 let result = engine.process(&cmd, ctx);
                 Self::handle_commit_result(&result, ui_tx, completion_generation);

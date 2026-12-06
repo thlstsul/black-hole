@@ -10,13 +10,75 @@ use super::service::{apply_auto_input_mode_toggle, caret_context_for_show};
 use super::{
     ServiceInner, lock_service, locked, no_active_composition, safe_com, send_ui_command_inner,
 };
-use black_hole_shared::{ModeSuggestion, UiCommand, suggest_input_mode};
+use black_hole_shared::{KeyEvent, ModeSuggestion, UiCommand, suggest_input_mode};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tracing::{debug, info};
 use windows::Win32::UI::TextServices::{
     ITfComposition, ITfContext, ITfEditSession, ITfEditSession_Impl,
 };
 use windows_core::{Interface, Result, implement};
+
+/// 英文模式自动切换评估去重窗口：同一按键在 OnTestKeyDown 评估后，
+/// 该时间窗内 OnKeyDown 收到同键视为同一次按下，跳过重复评估
+/// （部分应用对同一按键两个回调都会调用）。
+pub(super) const ENG_EVAL_DEDUP_WINDOW: Duration = Duration::from_millis(200);
+
+/// 按键事件是否为可输入字符（ASCII 字母/数字/标点）。
+/// OnTestKeyDown/OnKeyDown 的按键拦截判定与英文模式自动切换评估门控共用。
+pub(super) fn is_input_char_event(evt: &KeyEvent) -> bool {
+    if evt.key.len() != 1 {
+        return false;
+    }
+    let Some(ch) = evt.key.chars().next() else {
+        return false;
+    };
+    ch.is_ascii_alphanumeric() || ch.is_ascii_punctuation()
+}
+
+/// 英文模式自动切换的按键级决策结果（由 [`decide_english_auto_switch`] 产生）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EnglishEvalDecision {
+    /// 是否应用新 pic 刷新 context（pic 非空时无条件刷新，
+    /// 防焦点切换后的陈旧 ITfContext；空 pic 保留既有有效上下文）。
+    pub(crate) refresh_context: bool,
+    /// 是否应执行英→中自动切换评估。
+    pub(crate) evaluate: bool,
+}
+
+/// 英文模式按键是否应执行英→中自动切换评估（可测纯函数）。
+///
+/// 门控与 OnTestKeyDown/OnKeyDown 两个英文分支共用：
+/// - 开关开启（auto_switch）
+/// - 无进行中的合成（has_composition=false）
+/// - 评估时 context 可用：pic 非空（将刷新）或既有 context 非空（空 pic 保留）
+/// - 是字符输入键（is_input_key；Shift/方向键等非输入键直接放行）
+/// - 本次按键未在 OnTestKeyDown 已评估过（already_evaluated，去重窗口）
+/// - 当前应用可取得光标周围文本（!context_unreadable；VSCode/Zed 等读不到
+///   语境的应用禁用评估，避免逐键发起注定失败的同步探测会话）
+///
+/// 将决策从 COM 回调中提取为纯函数，便于单测覆盖刷新/空 pic 保留/去重
+/// 三个关键场景；回调仅负责执行动作（刷新 context、请求评估会话）。
+pub(crate) fn decide_english_auto_switch(
+    auto_switch: bool,
+    has_composition: bool,
+    context_was_some: bool,
+    pic_present: bool,
+    is_input_key: bool,
+    already_evaluated: bool,
+    context_unreadable: bool,
+) -> EnglishEvalDecision {
+    let context_after = pic_present || context_was_some;
+    EnglishEvalDecision {
+        refresh_context: pic_present,
+        evaluate: auto_switch
+            && !has_composition
+            && context_after
+            && is_input_key
+            && !already_evaluated
+            && !context_unreadable,
+    }
+}
 
 /// 自动切换生效后的收尾：重置引擎、同步系统 compartment、刷新语言栏图标，
 /// 并向 daemon 上报临时模式（`SetInputModeTransient` 只更新共享状态、不持久化；

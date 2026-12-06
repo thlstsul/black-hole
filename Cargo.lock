@@ -456,6 +456,7 @@ dependencies = [
 name = "black-hole-shared"
 version = "0.1.0"
 dependencies = [
+ "rmp-serde",
  "serde",
 ]
 

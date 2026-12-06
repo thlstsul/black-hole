@@ -107,3 +107,193 @@ pub enum UiCommand {
     },
     Exit,
 }
+
+#[cfg(test)]
+mod tests {
+    //! 契约 round-trip 测试：每个命令必须能经 IPC 线上格式
+    //! （`rmp_serde::Serializer::new` 编码 + `from_slice` 解码，与
+    //! black-hole-platform 的 ipc.rs 完全一致）无损往返。
+    //!
+    //! 新增命令变体时在此补一条用例；漏掉的命令会在下一次
+    //! `cargo test -p black-hole-shared` 时由编译穷尽性检查暴露
+    //! （`all_variants_covered` 强制 match 不允许通配）。
+
+    use std::fmt::Debug;
+
+    use serde::de::DeserializeOwned;
+
+    use super::*;
+    use crate::keys::{KeyState, Modifiers};
+
+    /// 与 ipc.rs 的 write_frame_buf / read_frame 相同的编解码路径
+    fn round_trip<T>(value: &T)
+    where
+        T: Serialize + DeserializeOwned + PartialEq + Debug,
+    {
+        let bytes =
+            rmp_serde::to_vec(value).unwrap_or_else(|e| panic!("serialize {value:?} failed: {e}"));
+        let decoded: T = rmp_serde::from_slice(&bytes)
+            .unwrap_or_else(|e| panic!("deserialize {} failed: {e}", hex(&bytes)));
+        assert_eq!(value, &decoded, "round-trip mismatch");
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn candidate(text: &str) -> Candidate {
+        Candidate {
+            text: text.to_string(),
+            comment: Some("注释".to_string()),
+            score: 42,
+        }
+    }
+
+    fn key_event() -> KeyEvent {
+        KeyEvent {
+            key: "ArrowDown".to_string(),
+            modifiers: Modifiers {
+                shift: false,
+                ctrl: true,
+                alt: false,
+                meta: false,
+                capslock: false,
+            },
+            state: KeyState::Press,
+        }
+    }
+
+    fn key_bindings() -> KeyBindings {
+        KeyBindings {
+            next_candidate: "ArrowDown".to_string(),
+            prev_candidate: "ArrowUp".to_string(),
+            commit: "Space".to_string(),
+            cancel: "Escape".to_string(),
+            switch_scheme: "Ctrl+Shift+F12".to_string(),
+            commit_sentence: "Tab".to_string(),
+        }
+    }
+
+    fn candidate_window_settings() -> CandidateWindowSettings {
+        CandidateWindowSettings {
+            font_size: 16,
+            max_candidates: 5,
+            width: 400,
+            item_height: 36,
+        }
+    }
+
+    #[test]
+    fn engine_command_round_trip() {
+        let commands = vec![
+            EngineCommand::Key(key_event()),
+            EngineCommand::SetContext(InputContext::caret(10, 20, 30)),
+            EngineCommand::SelectCandidate(3),
+            EngineCommand::SwitchScheme(SchemeId::Shuangpin),
+            EngineCommand::UpdateKeyBindings(key_bindings()),
+            EngineCommand::UpdateCompletion(Some(CompletionHint {
+                code: "wo".to_string(),
+                selected_index: 1,
+                text: "们好".to_string(),
+            })),
+            EngineCommand::UpdateCompletion(None),
+            EngineCommand::Reset,
+            EngineCommand::Shutdown,
+        ];
+        // 穷尽性守卫：新增变体时此 match 编译报错，提示补 round-trip 用例
+        for cmd in &commands {
+            match cmd {
+                EngineCommand::Key(_) => {}
+                EngineCommand::SetContext(_) => {}
+                EngineCommand::SelectCandidate(_) => {}
+                EngineCommand::SwitchScheme(_) => {}
+                EngineCommand::UpdateKeyBindings(_) => {}
+                EngineCommand::UpdateCompletion(_) => {}
+                EngineCommand::Reset => {}
+                EngineCommand::Shutdown => {}
+            }
+            round_trip(cmd);
+        }
+    }
+
+    #[test]
+    fn ui_command_round_trip() {
+        let commands = vec![
+            UiCommand::ShowCandidates {
+                code: "nihao".to_string(),
+                candidates: vec![candidate("你好"), candidate("尼浩")],
+                selected_index: 1,
+                context: InputContext::caret(1, 2, 3),
+                expanded: true,
+            },
+            UiCommand::UpdatePosition {
+                context: InputContext::caret(4, 5, 6),
+            },
+            UiCommand::HideCandidates,
+            UiCommand::CommitText("上屏文本".to_string()),
+            UiCommand::Completion {
+                code: "wo".to_string(),
+                selected_index: 0,
+                text: Some("我们".to_string()),
+            },
+            UiCommand::Completion {
+                code: "wo".to_string(),
+                selected_index: 0,
+                text: None,
+            },
+            UiCommand::CompletionPending {
+                code: "wo".to_string(),
+                selected_index: 2,
+            },
+            UiCommand::UpdateStatus("状态".to_string()),
+            UiCommand::ShowSettings,
+            UiCommand::SetAutoStart(true),
+            UiCommand::SetTheme(Theme::Dark),
+            UiCommand::SwitchScheme(SchemeId::Pinyin),
+            UiCommand::SetInputMode(true),
+            UiCommand::SetInputModeTransient(false),
+            UiCommand::SetAutoSwitch(true),
+            UiCommand::SetCandidateWindowSettings(candidate_window_settings()),
+            UiCommand::SetCommitSentenceKey("Tab".to_string()),
+            UiCommand::ShowModeIndicator {
+                context: Some(InputContext::caret(7, 8, 9)),
+                invalidate_caret: false,
+                english: true,
+            },
+            UiCommand::ShowModeIndicator {
+                context: None,
+                invalidate_caret: true,
+                english: false,
+            },
+            UiCommand::HideModeIndicator {
+                invalidate_caret: true,
+            },
+            UiCommand::Exit,
+        ];
+        // 穷尽性守卫：新增变体时此 match 编译报错，提示补 round-trip 用例
+        for cmd in &commands {
+            match cmd {
+                UiCommand::ShowCandidates { .. } => {}
+                UiCommand::UpdatePosition { .. } => {}
+                UiCommand::HideCandidates => {}
+                UiCommand::CommitText(_) => {}
+                UiCommand::Completion { .. } => {}
+                UiCommand::CompletionPending { .. } => {}
+                UiCommand::UpdateStatus(_) => {}
+                UiCommand::ShowSettings => {}
+                UiCommand::SetAutoStart(_) => {}
+                UiCommand::SetTheme(_) => {}
+                UiCommand::SwitchScheme(_) => {}
+                UiCommand::SetInputMode(_) => {}
+                UiCommand::SetInputModeTransient(_) => {}
+                UiCommand::SetAutoSwitch(_) => {}
+                UiCommand::SetCandidateWindowSettings(_) => {}
+                UiCommand::SetCommitSentenceKey(_) => {}
+                UiCommand::ShowModeIndicator { .. } => {}
+                UiCommand::HideModeIndicator { .. } => {}
+                UiCommand::Exit => {}
+            }
+            round_trip(cmd);
+        }
+    }
+}

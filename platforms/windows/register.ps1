@@ -117,6 +117,46 @@ if (Test-Path $ctfmonPath) {
     Start-Process $ctfmonPath
 }
 
+# ---------------------------------------------------------------------------
+# Restart the black-hole daemon (stale DLL copy + IPC pipe must be renewed)
+# ---------------------------------------------------------------------------
+$daemonName = "black-hole"
+$daemonPath = Join-Path $repoRoot "target" $profile "black-hole.exe"
+if (-not (Test-Path $daemonPath)) {
+    # 先检查二进制再动进程：路径不存在时绝不能杀掉运行中的 daemon
+    # （可能是其它构建目录的版本），否则 IME 失去后端且无法自动恢复
+    Write-Warning "  Daemon binary not found at $daemonPath."
+    Write-Warning "  Any running daemon is left untouched; start the correct build manually after registering."
+} else {
+    $running = Get-Process -Name $daemonName -ErrorAction SilentlyContinue
+    if ($running) {
+        Write-Host "  Stopping running daemon ($daemonName)..."
+        # 优雅退出优先：给 daemon 机会完成 settings.json 写入与 IPC 收尾
+        #（taskkill 不带 /F 发送 WM_CLOSE）；超时仍未退出才强杀，
+        # 避免截断持久化写入导致配置损坏
+        foreach ($p in $running) {
+            taskkill /PID $p.Id 2>&1 | Out-Null
+        }
+        $deadline = (Get-Date).AddSeconds(3)
+        while ((Get-Process -Name $daemonName -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {
+            Start-Sleep -Milliseconds 200
+        }
+        if (Get-Process -Name $daemonName -ErrorAction SilentlyContinue) {
+            Write-Host "  Daemon did not exit gracefully within 3s; force killing..."
+            Stop-Process -Name $daemonName -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    Write-Host "  Starting daemon: $daemonPath"
+    Start-Process $daemonPath
+}
+
+Write-Host ""
+Write-Host "NOTE: the IME DLL is loaded into EACH host application at startup."
+Write-Host "  Running apps keep the OLD DLL until they are restarted. For a full"
+Write-Host "  effect, restart the apps you type in (editors, browsers, etc.), or"
+Write-Host "  sign out/in if in-place restart is not practical."
+
 Write-Host ""
 Write-Host "Registration complete."
 Write-Host ""

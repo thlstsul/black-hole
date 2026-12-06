@@ -7,3 +7,7 @@ license.workspace = true
 
 [dependencies]
 serde = { workspace = true }
+
+[dev-dependencies]
+# IPC 线上格式（与 black-hole-platform 的 ipc.rs 一致），契约测试用
+rmp-serde = { workspace = true }

@@ -1264,7 +1264,13 @@ fn apply_ui_command(s: &mut AppState, cmd: UiCommand) -> bool {
             s.exiting.store(true, Ordering::SeqCst);
             should_repaint = true;
         }
-        _ => {}
+        // 穷尽列出：候选窗线程不消费的命令（设置面板/语言栏/方案相关）。
+        // 新增 UiCommand 变体时此处编译报错，强制决定其对候选窗的影响
+        UiCommand::ShowSettings
+        | UiCommand::SetAutoStart(_)
+        | UiCommand::SwitchScheme(_)
+        | UiCommand::SetAutoSwitch(_)
+        | UiCommand::UpdateStatus(_) => {}
     }
     should_repaint
 }

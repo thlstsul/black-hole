@@ -495,7 +495,25 @@ pub(crate) fn send_ui_command_inner(inner_arc: &Arc<Mutex<ServiceInner>>, cmd: U
         UiCommand::HideModeIndicator { invalidate_caret } => {
             Some(IndicatorUpdate::Hide(*invalidate_caret))
         }
-        _ => None,
+        // 穷尽列出：其余命令不涉及徽标可见性标志。新增 UiCommand 变体时
+        // 此处编译报错，强制决定其是否需要维护源侧徽标标志
+        UiCommand::ShowCandidates { .. }
+        | UiCommand::UpdatePosition { .. }
+        | UiCommand::HideCandidates
+        | UiCommand::CommitText(_)
+        | UiCommand::Completion { .. }
+        | UiCommand::CompletionPending { .. }
+        | UiCommand::UpdateStatus(_)
+        | UiCommand::ShowSettings
+        | UiCommand::SetAutoStart(_)
+        | UiCommand::SetTheme(_)
+        | UiCommand::SwitchScheme(_)
+        | UiCommand::SetInputMode(_)
+        | UiCommand::SetInputModeTransient(_)
+        | UiCommand::SetAutoSwitch(_)
+        | UiCommand::SetCandidateWindowSettings(_)
+        | UiCommand::SetCommitSentenceKey(_)
+        | UiCommand::Exit => None,
     };
 
     // Hide 的去重判定在发送前完成（已隐藏的英文直输 Hide 不发）：焦点失效
@@ -775,7 +793,25 @@ fn handle_ipc_client(
                             let _ = ui_tx.send(ui_cmd);
                         }
                     }
-                    _ => {
+                    // 穷尽列出：不涉跨进程仲裁的命令直接转发。新增 UiCommand
+                    // 变体时此处编译报错，强制决定其是否需要 Show/Hide/位置
+                    // 同类的聚焦连接过滤
+                    UiCommand::ShowCandidates { .. }
+                    | UiCommand::HideCandidates
+                    | UiCommand::CommitText(_)
+                    | UiCommand::Completion { .. }
+                    | UiCommand::CompletionPending { .. }
+                    | UiCommand::UpdateStatus(_)
+                    | UiCommand::ShowSettings
+                    | UiCommand::SetAutoStart(_)
+                    | UiCommand::SetTheme(_)
+                    | UiCommand::SwitchScheme(_)
+                    | UiCommand::SetInputMode(_)
+                    | UiCommand::SetInputModeTransient(_)
+                    | UiCommand::SetAutoSwitch(_)
+                    | UiCommand::SetCandidateWindowSettings(_)
+                    | UiCommand::SetCommitSentenceKey(_)
+                    | UiCommand::Exit => {
                         let _ = ui_tx.send(ui_cmd);
                     }
                 }

@@ -189,7 +189,9 @@ impl Engine {
                 self.scheme.update_completion(completion.clone());
                 SchemeResult::Ignored
             }
-            _ => SchemeResult::Ignored,
+            // SetContext 只更新 daemon 侧上下文；Shutdown 仅唤醒 daemon 的
+            // 事件循环——两者对引擎无动作
+            EngineCommand::SetContext(_) | EngineCommand::Shutdown => SchemeResult::Ignored,
         }
     }
 
